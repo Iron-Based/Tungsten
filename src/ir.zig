@@ -1056,80 +1056,135 @@ pub const PhiIncoming = struct {
 // Textual IR Printer
 // ============================================================================
 
+pub const wfr_abi_version: u32 = 1;
+
 pub fn printModule(module: *Module, writer: anytype) !void {
     // `writer` is a pointer to an std.Io.Writer (or compatible) whose methods
     // mutate the writer through the pointer.
     const w = writer;
+    try w.print("wfr_abi {d}\ntarget {s}\n\n", .{ wfr_abi_version, @tagName(module.target) });
+
+    for (module.types.items, 0..) |ty, type_idx| {
+        try w.print("type %t{d} = ", .{type_idx});
+        try printTypeDefinition(ty, w);
+        try w.writeByte('\n');
+    }
+    if (module.types.items.len > 0) try w.writeByte('\n');
+
     for (module.externs.items) |ext| {
         try w.print("extern {s}\n", .{module.strings.get(ext.name)});
     }
+    if (module.externs.items.len > 0) try w.writeByte('\n');
 
     for (module.globals.items) |global| {
         const name = module.strings.get(global.name);
         switch (global.kind) {
             .string => |data| {
                 try w.print("global @{s} = string \"", .{name});
-                const bytes = module.strings.get(data);
-                for (bytes) |byte| {
-                    switch (byte) {
-                        '"' => try w.writeAll("\\\""),
-                        '\\' => try w.writeAll("\\\\"),
-                        else => try w.writeByte(byte),
-                    }
-                }
-                try w.print("\"\n", .{});
+                try printEscapedString(module.strings.get(data), w);
+                try w.writeAll("\"\n");
             },
             .data => |data| {
                 try w.print("global @{s} = {s}data [", .{ name, if (data.mutable) "mut " else "const " });
                 for (data.bytes, 0..) |byte, i| {
-                    if (i > 0) try w.print(", ", .{});
+                    if (i > 0) try w.writeAll(", ");
                     try w.print("{d}", .{byte});
                 }
-                try w.print("]", .{});
+                try w.writeByte(']');
                 if (data.relocations.len > 0) {
-                    try w.print(" reloc [", .{});
+                    try w.writeAll(" reloc [");
                     for (data.relocations, 0..) |relocation, i| {
-                        if (i > 0) try w.print(", ", .{});
+                        if (i > 0) try w.writeAll(", ");
                         const target = module.globals.items[@backingInt(relocation.global)];
                         try w.print("{d}:@{s}", .{ relocation.offset, module.strings.get(target.name) });
                     }
-                    try w.print("]", .{});
+                    try w.writeByte(']');
                 }
-                try w.print("\n", .{});
+                try w.writeByte('\n');
             },
             .fn_array => |funcs| {
                 try w.print("global @{s} = fn_array [", .{name});
                 for (funcs, 0..) |func, i| {
-                    if (i > 0) try w.print(", ", .{});
+                    if (i > 0) try w.writeAll(", ");
                     try w.print("@fn{d}", .{func});
                 }
-                try w.print("]\n", .{});
+                try w.writeAll("]\n");
             },
         }
     }
+    if (module.globals.items.len > 0) try w.writeByte('\n');
 
     for (module.functions.items) |func| {
         const name = module.strings.get(func.name);
         try w.print("fn @{s}() {{\n", .{name});
+        try w.print("  .return-type %t{d}\n", .{@backingInt(func.return_type)});
+        try w.print("  .param-count {d}\n", .{func.param_count});
 
         for (func.blocks.items, 0..) |block, block_idx| {
-            try w.print("  bb{}:\n", .{block_idx});
+            try w.print("  bb{d}:\n", .{block_idx});
 
             const start = @backingInt(block.first_inst);
             const end = start + block.inst_count;
             for (func.instructions.items[start..end], 0..) |inst, i| {
                 const inst_idx = start + i;
-                try w.print("    ", .{});
+                try w.writeAll("    ");
                 if (inst.producesValue()) {
                     try w.print("%{d} = ", .{func.param_count + inst_idx});
                 }
                 try printInstruction(module, func, inst, w);
-                try w.print("\n", .{});
+                if (hasPrintedType(inst.opcode)) {
+                    try w.print(" : %t{d}", .{@backingInt(inst.type_idx)});
+                }
+                try w.writeByte('\n');
             }
         }
 
-        try w.print("}}\n\n", .{});
+        try w.writeAll("}\n\n");
     }
+}
+
+fn printTypeDefinition(ty: IrType, writer: anytype) !void {
+    const w = writer;
+    switch (ty) {
+        .void => try w.writeAll("void"),
+        .bool_type => try w.writeAll("bool"),
+        .int => |int| try w.print("{c}{d}", .{ if (int.signed) @as(u8, 'i') else 'u', int.bits }),
+        .float => |float| try w.writeAll(@tagName(float)),
+        .pointer => |pointer| try w.print("ptr %t{d}", .{@backingInt(pointer.elem)}),
+        .function => |function| {
+            try w.writeAll("fn(");
+            for (function.param_types, 0..) |param, i| {
+                if (i > 0) try w.writeAll(", ");
+                try w.print("%t{d}", .{@backingInt(param)});
+            }
+            try w.print(") -> %t{d}", .{@backingInt(function.return_type)});
+        },
+        .function_value => |function_value| try w.print("fn_value %t{d}", .{@backingInt(function_value.signature)}),
+    }
+}
+
+fn printEscapedString(bytes: []const u8, writer: anytype) !void {
+    for (bytes) |byte| {
+        switch (byte) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0 => try writer.writeAll("\\0"),
+            else => if (byte >= 0x20 and byte <= 0x7e)
+                try writer.writeByte(byte)
+            else
+                try writer.print("\\x{x:0>2}", .{byte}),
+        }
+    }
+}
+
+fn hasPrintedType(opcode: Opcode) bool {
+    return switch (opcode) {
+        .br, .cond_br, .table_switch, .ret, .ret_void, .trap => false,
+        else => true,
+    };
 }
 
 fn printInstruction(module: *Module, func: Function, inst: Instruction, writer: anytype) !void {
@@ -1137,7 +1192,10 @@ fn printInstruction(module: *Module, func: Function, inst: Instruction, writer: 
     const ops = func.getOperands(inst.operands);
     switch (inst.opcode) {
         .iconst => try w.print("iconst {d}", .{@as(i64, @bitCast((@as(u64, ops[1]) << 32) | ops[0]))}),
-        .fconst => try w.print("fconst {d}", .{@as(f64, @bitCast((@as(u64, ops[1]) << 32) | ops[0]))}),
+        .fconst => {
+            const bits = (@as(u64, ops[1]) << 32) | ops[0];
+            try w.print("fconst 0x{x:0>16}", .{bits});
+        },
         .add => try w.print("add %{d}, %{d}", .{ ops[0], ops[1] }),
         .sub => try w.print("sub %{d}, %{d}", .{ ops[0], ops[1] }),
         .mul => try w.print("mul %{d}, %{d}", .{ ops[0], ops[1] }),
@@ -1236,10 +1294,11 @@ fn printInstruction(module: *Module, func: Function, inst: Instruction, writer: 
         .load => try w.print("load %{d}", .{ops[0]}),
         .store => try w.print("store %{d}, %{d}", .{ ops[0], ops[1] }),
         .phi => {
-            try w.print("phi ", .{});
+            try w.writeAll("phi");
             var i: usize = 0;
             while (i + 1 < ops.len) : (i += 2) {
-                try w.print("[ %{d}, bb{d} ] ", .{ ops[i], ops[i + 1] });
+                try w.writeAll(if (i == 0) " " else ", ");
+                try w.print("[ %{d}, bb{d} ]", .{ ops[i], ops[i + 1] });
             }
         },
     }
@@ -1364,7 +1423,7 @@ test "extended opcodes and globals" {
     try std.testing.expect(std.mem.indexOf(u8, text, "global @fn_array = fn_array [@fn0]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "ret_void") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "iconst 10") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "fconst 1.5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fconst 0x3ff8000000000000") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "srem %0, %1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "urem %0, %1") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "fadd %0, %1") != null);

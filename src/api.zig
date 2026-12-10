@@ -58,6 +58,7 @@ pub const PhiIncoming = ir.PhiIncoming;
 pub const GlobalIdx = ir.GlobalIdx;
 pub const GlobalDataRelocation = ir.DataRelocation;
 pub const ObjectSelection = codegen.EmitSelection;
+pub const wfr_abi_version = ir.wfr_abi_version;
 
 /// Byte size of a fn-value record: `{ fn_ptr: u64, env_ptr: u64 }`.
 pub const fn_value_size = ir.fn_value_size;
@@ -591,7 +592,7 @@ pub const Context = struct {
     // Output — Textual IR
     // ========================================================================
 
-    /// Print the module's textual IR representation to `writer`.
+    /// Print the module in the deterministic, versioned wfr_abi format.
     pub fn print(self: *Context, writer: anytype) !void {
         try ir.printModule(&self.module, writer);
     }
@@ -1182,6 +1183,138 @@ test "conversion opcodes build through the Context" {
     const text = buf[0..w.end];
     try std.testing.expect(std.mem.indexOf(u8, text, "sext %0") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "bitcast %5") != null);
+}
+
+fn buildWfrAbiGoldenContext(ctx: *Context) !void {
+    const void_ty = try ctx.voidType();
+    const bool_ty = try ctx.boolType();
+    const i32_ty = try ctx.intType(true, 32);
+    const u64_ty = try ctx.intType(false, 64);
+    const f64_ty = try ctx.floatType(.f64);
+    const ptr_ty = try ctx.ptrType(i32_ty);
+    const signature_ty = try ctx.funcType(i32_ty, &.{ i32_ty, ptr_ty });
+    _ = try ctx.fnValueType(signature_ty);
+    _ = bool_ty;
+    _ = u64_ty;
+
+    const helper = try ctx.addFunction("helper", void_ty, 0);
+    ctx.setCurrentFunction(helper);
+    const helper_entry = try ctx.appendBlock();
+    ctx.setCurrentBlock(helper_entry);
+    _ = try ctx.buildRetVoid();
+
+    const greeting = try ctx.addStringGlobal("greeting", "hello");
+    _ = try ctx.addDataGlobal(
+        "descriptor",
+        &.{ 0, 0, 0, 0, 0, 0, 0, 0 },
+        false,
+        &.{.{ .offset = 0, .global = greeting }},
+    );
+    _ = try ctx.addFnArrayGlobal("helpers", &.{helper});
+
+    const main = try ctx.addFunction("main", i32_ty, 2);
+    ctx.setCurrentFunction(main);
+    const entry = try ctx.appendBlock();
+    ctx.setCurrentBlock(entry);
+    const forty_two = try ctx.buildIntConst(i32_ty, 42);
+    _ = try ctx.buildFloatConst(f64_ty, 1.5);
+    const answer = try ctx.buildAdd(i32_ty, forty_two, ctx.getParam(0));
+    const greeting_ptr = try ctx.buildGlobalAddr(ptr_ty, greeting);
+    _ = try ctx.buildStore(i32_ty, greeting_ptr, answer);
+    _ = try ctx.buildExternCall("write", i32_ty, &.{ greeting_ptr, ctx.getParam(1) });
+    _ = try ctx.buildRet(answer);
+}
+
+test "wfr_abi golden output is deterministic across contexts and runs" {
+    const expected =
+        "wfr_abi 1\n" ++
+        "target linux_x86_64\n" ++
+        "\n" ++
+        "type %t0 = void\n" ++
+        "type %t1 = bool\n" ++
+        "type %t2 = i32\n" ++
+        "type %t3 = u64\n" ++
+        "type %t4 = f64\n" ++
+        "type %t5 = ptr %t2\n" ++
+        "type %t6 = fn(%t2, %t5) -> %t2\n" ++
+        "type %t7 = fn_value %t6\n" ++
+        "\n" ++
+        "extern write\n" ++
+        "\n" ++
+        "global @greeting = string \"hello\"\n" ++
+        "global @descriptor = const data [0, 0, 0, 0, 0, 0, 0, 0] reloc [0:@greeting]\n" ++
+        "global @helpers = fn_array [@fn0]\n" ++
+        "\n" ++
+        "fn @helper() {\n" ++
+        "  .return-type %t0\n" ++
+        "  .param-count 0\n" ++
+        "  bb0:\n" ++
+        "    ret_void\n" ++
+        "}\n" ++
+        "\n" ++
+        "fn @main() {\n" ++
+        "  .return-type %t2\n" ++
+        "  .param-count 2\n" ++
+        "  bb0:\n" ++
+        "    %2 = iconst 42 : %t2\n" ++
+        "    %3 = fconst 0x3ff8000000000000 : %t4\n" ++
+        "    %4 = add %2, %0 : %t2\n" ++
+        "    %5 = global_addr @greeting : %t5\n" ++
+        "    store %5, %4 : %t2\n" ++
+        "    %7 = extern_call write(%5, %1) : %t2\n" ++
+        "    ret %4\n" ++
+        "}\n" ++
+        "\n";
+
+    var buffers: [3][4096]u8 = undefined;
+    var ends: [3]usize = undefined;
+
+    const first = try Context.init(std.testing.allocator, .linux_x86_64);
+    defer first.deinit();
+    try buildWfrAbiGoldenContext(first);
+    for (0..2) |run| {
+        var writer = std.Io.Writer.fixed(&buffers[run]);
+        try first.print(&writer);
+        ends[run] = writer.end;
+    }
+
+    const second = try Context.init(std.testing.allocator, .linux_x86_64);
+    defer second.deinit();
+    try buildWfrAbiGoldenContext(second);
+    var second_writer = std.Io.Writer.fixed(&buffers[2]);
+    try second.print(&second_writer);
+    ends[2] = second_writer.end;
+
+    try std.testing.expectEqual(@as(u32, 1), wfr_abi_version);
+    try std.testing.expectEqualStrings(expected, buffers[0][0..ends[0]]);
+    try std.testing.expectEqualStrings(buffers[0][0..ends[0]], buffers[1][0..ends[1]]);
+    try std.testing.expectEqualStrings(buffers[0][0..ends[0]], buffers[2][0..ends[2]]);
+}
+
+test "wfr_abi strings and floats have canonical byte-exact spellings" {
+    const ctx = try Context.init(std.testing.allocator, .linux_x86_64);
+    defer ctx.deinit();
+
+    const f64_ty = try ctx.floatType(.f64);
+    _ = try ctx.addStringGlobal("bytes", "A\n\r\t\x00\"\\\x1f\x7f\x80");
+    const main = try ctx.addFunction("main", f64_ty, 0);
+    ctx.setCurrentFunction(main);
+    const entry = try ctx.appendBlock();
+    ctx.setCurrentBlock(entry);
+    const negative_zero: f64 = @bitCast(@as(u64, 0x8000000000000000));
+    const nan_with_payload: f64 = @bitCast(@as(u64, 0x7ff8000000000042));
+    const zero_value = try ctx.buildFloatConst(f64_ty, negative_zero);
+    _ = try ctx.buildFloatConst(f64_ty, nan_with_payload);
+    _ = try ctx.buildRet(zero_value);
+
+    var buffer: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buffer);
+    try ctx.print(&writer);
+    const text = buffer[0..writer.end];
+
+    try std.testing.expect(std.mem.indexOf(u8, text, "global @bytes = string \"A\\n\\r\\t\\0\\\"\\\\\\x1f\\x7f\\x80\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fconst 0x8000000000000000 : %t0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "fconst 0x7ff8000000000042 : %t0") != null);
 }
 
 fn readU16(bytes: []const u8, off: usize) u16 {

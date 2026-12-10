@@ -2,6 +2,11 @@
 
 Tungsten's IR uses a simple, SSA-based textual format close to standard assembly syntax.
 
+> These snippets illustrate individual instruction shapes, not complete
+> versioned modules. Canonical output includes the `wfr_abi 1` header, target,
+> type table, function metadata, and instruction type suffixes specified in
+> `docs/wfr_abi.md`; serialized files use the `.wfir` extension.
+
 ## Basic Structure
 
 ```

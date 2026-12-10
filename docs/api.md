@@ -789,7 +789,10 @@ const phi_val = try ctx.buildPhi(i32_ty, &.{
 pub fn print(self: *Context, writer: anytype) !void
 ```
 
-Print the module's textual IR to `writer`. Useful for debugging.
+Print the module's deterministic, versioned `wfr_abi` textual IR to `writer`.
+The recommended file extension is `.wfir`; the complete grammar and
+canonicalization rules are in `docs/wfr_abi.md`. This output is suitable for
+both debugging and frontend-independent interchange.
 
 ```zig
 try ctx.print(std.io.getStdOut().writer());
