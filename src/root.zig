@@ -18,6 +18,7 @@ pub const ferro_resolver = @import("ferro_resolver.zig");
 pub const ferro_reloc = @import("ferro_reloc.zig");
 pub const ferro_elf = @import("ferro_elf.zig");
 pub const ferro_pe = @import("ferro_pe.zig");
+pub const coverage = @import("coverage.zig");
 
 test {
     _ = @import("ir.zig");
@@ -38,4 +39,5 @@ test {
     _ = @import("ferro_reloc.zig");
     _ = @import("ferro_elf.zig");
     _ = @import("ferro_pe.zig");
+    _ = @import("coverage.zig");
 }

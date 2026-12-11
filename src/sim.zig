@@ -19,6 +19,11 @@ pub const Simulator = struct {
     /// Whether each slot has been defined (to detect use of uninitialized
     /// slots).
     defined: std.ArrayList(bool),
+    /// Byte-addressed memory is independent from SSA slots. Addresses still
+    /// use `slot_index * 8`, but stores can never overwrite pointer values.
+    memory: std.ArrayList(i64),
+    memory_defined: std.ArrayList(bool),
+    global_addresses: []i64,
 
     /// Program counter: index of the current instruction within the current
     /// function's flat instruction list.
@@ -42,6 +47,9 @@ pub const Simulator = struct {
     retval: i64,
     /// Number of IR instructions executed, including control flow and traps.
     instructions_executed: u64,
+    /// Optional execution budget. Reaching it returns `InstructionLimitExceeded`;
+    /// `null` preserves unrestricted execution for ordinary simulator clients.
+    instruction_limit: ?u64,
     /// Whether the current function has executed `ret`/`ret_void`.
     halted: bool,
     /// Trace output writer (optional).
@@ -64,6 +72,9 @@ pub const Simulator = struct {
             .module = module,
             .slots = .empty,
             .defined = .empty,
+            .memory = .empty,
+            .memory_defined = .empty,
+            .global_addresses = undefined,
             .pc = 0,
             .current_func = func_idx,
             .current_block = 0,
@@ -73,18 +84,25 @@ pub const Simulator = struct {
             .value_types = undefined,
             .retval = 0,
             .instructions_executed = 0,
+            .instruction_limit = null,
             .halted = false,
             .trace = null,
             .call_stack = .empty,
         };
+        sim.global_addresses = try gpa.alloc(i64, module.globals.items.len);
+        errdefer sim.deinit();
         sim.buildBlockMap(func_idx);
         sim.buildValueTypeMap(func_idx);
+        try sim.initGlobals();
         return sim;
     }
 
     pub fn deinit(self: *Simulator) void {
         self.slots.deinit(self.gpa);
         self.defined.deinit(self.gpa);
+        self.memory.deinit(self.gpa);
+        self.memory_defined.deinit(self.gpa);
+        self.gpa.free(self.global_addresses);
         self.call_stack.deinit(self.gpa);
         self.gpa.free(self.block_pcs);
         self.gpa.free(self.block_counts);
@@ -106,11 +124,12 @@ pub const Simulator = struct {
         const nblocks = func.blocks.items.len;
         self.block_pcs = self.gpa.alloc(usize, nblocks) catch unreachable;
         self.block_counts = self.gpa.alloc(u32, nblocks) catch unreachable;
-        var pc: usize = 0;
         for (func.blocks.items, 0..) |block, i| {
-            self.block_pcs[i] = pc;
+            // Block indices are logical labels, not physical layout positions.
+            // Reader round trips and optimized lowering may store a later label
+            // before an earlier one in the flat instruction array.
+            self.block_pcs[i] = @backingInt(block.first_inst);
             self.block_counts[i] = block.inst_count;
-            pc += @intCast(block.inst_count);
         }
     }
 
@@ -127,6 +146,14 @@ pub const Simulator = struct {
                 self.value_types[func.param_count + i] = @backingInt(inst.type_idx);
             }
         }
+    }
+
+    fn rebuildFunctionMaps(self: *Simulator, func_idx: usize) void {
+        self.gpa.free(self.block_pcs);
+        self.gpa.free(self.block_counts);
+        self.gpa.free(self.value_types);
+        self.buildBlockMap(func_idx);
+        self.buildValueTypeMap(func_idx);
     }
 
     /// The type of the value in `slot`, or null when unknown (parameter).
@@ -168,11 +195,108 @@ pub const Simulator = struct {
         self.defined.items[idx] = true;
     }
 
-    fn readSlotOrZero(self: *Simulator, slot_index: u32) !i64 {
-        return self.readSlot(slot_index) catch |err| switch (err) {
-            error.UninitializedSlot => 0,
-            else => return err,
-        };
+    fn ensureMemorySlot(self: *Simulator, slot_index: u32) !void {
+        const idx = @as(usize, @intCast(slot_index));
+        while (self.memory.items.len <= idx) {
+            try self.memory.append(self.gpa, 0);
+            try self.memory_defined.append(self.gpa, false);
+        }
+    }
+
+    fn readMemorySlot(self: *Simulator, slot_index: u32) !i64 {
+        try self.ensureMemorySlot(slot_index);
+        const idx = @as(usize, @intCast(slot_index));
+        // Unspecified native memory reads deterministically produce zero in
+        // the simulator. Uninitialized SSA slots remain hard errors.
+        if (!self.memory_defined.items[idx]) return 0;
+        return self.memory.items[idx];
+    }
+
+    fn writeMemorySlot(self: *Simulator, slot_index: u32, value: i64) !void {
+        try self.ensureMemorySlot(slot_index);
+        const idx = @as(usize, @intCast(slot_index));
+        self.memory.items[idx] = value;
+        self.memory_defined.items[idx] = true;
+    }
+
+    fn readMemorySlotOrZero(self: *Simulator, slot_index: u32) !i64 {
+        return self.readMemorySlot(slot_index);
+    }
+
+    fn allocateMemory(self: *Simulator, size: u32) !i64 {
+        const slots_needed = (size + 7) / 8;
+        const base_index = @as(u32, @intCast(self.memory.items.len));
+        if (slots_needed != 0) try self.ensureMemorySlot(base_index + slots_needed - 1);
+        // Native uninitialized storage is unspecified. Zeroing it here gives
+        // deterministic simulation, including unused enum-payload words that
+        // valid lowered code may materialize but never inspect semantically.
+        for (self.memory.items[base_index..], self.memory_defined.items[base_index..]) |*word, *defined| {
+            word.* = 0;
+            defined.* = true;
+        }
+        return @intCast(@as(u64, base_index) * 8);
+    }
+
+    fn writeMemoryByte(self: *Simulator, address: u64, byte: u8) !void {
+        const slot_index: u32 = @intCast(address / 8);
+        const shift: u6 = @intCast((address % 8) * 8);
+        const old_word: u64 = @bitCast(try self.readMemorySlotOrZero(slot_index));
+        const byte_mask = @as(u64, 0xff) << shift;
+        const new_word = (old_word & ~byte_mask) | (@as(u64, byte) << shift);
+        try self.writeMemorySlot(slot_index, @bitCast(new_word));
+    }
+
+    fn writeMemoryWord(self: *Simulator, address: i64, value: i64) !void {
+        const byte_address: u64 = @bitCast(address);
+        const raw: u64 = @bitCast(value);
+        for (0..8) |i| try self.writeMemoryByte(byte_address + i, @truncate(raw >> @as(u6, @intCast(i * 8))));
+    }
+
+    fn readMemoryWord(self: *Simulator, address: i64) !i64 {
+        const byte_address: u64 = @bitCast(address);
+        var raw: u64 = 0;
+        for (0..8) |i| {
+            const slot_index: u32 = @intCast((byte_address + i) / 8);
+            const shift: u6 = @intCast(((byte_address + i) % 8) * 8);
+            const word: u64 = @bitCast(try self.readMemorySlot(slot_index));
+            const byte: u8 = @truncate(word >> shift);
+            raw |= @as(u64, byte) << @as(u6, @intCast(i * 8));
+        }
+        return @bitCast(raw);
+    }
+
+    fn initGlobals(self: *Simulator) !void {
+        for (self.module.globals.items, 0..) |global, i| {
+            const size: u32 = switch (global.kind) {
+                .string => |text| @intCast(self.module.strings.get(text).len + 1),
+                .data => |data| @intCast(data.bytes.len),
+                .fn_array => |entries| @intCast(entries.len * 8),
+            };
+            self.global_addresses[i] = try self.allocateMemory(size);
+        }
+
+        for (self.module.globals.items, 0..) |global, i| {
+            const address = self.global_addresses[i];
+            switch (global.kind) {
+                .string => |text| {
+                    const bytes = self.module.strings.get(text);
+                    for (bytes, 0..) |byte, j| try self.writeMemoryByte(@intCast(@as(u64, @bitCast(address)) + j), byte);
+                    try self.writeMemoryByte(@intCast(@as(u64, @bitCast(address)) + bytes.len), 0);
+                },
+                .data => |data| {
+                    for (data.bytes, 0..) |byte, j| try self.writeMemoryByte(@intCast(@as(u64, @bitCast(address)) + j), byte);
+                    for (data.relocations) |relocation| {
+                        const target = self.global_addresses[@backingInt(relocation.global)];
+                        try self.writeMemoryWord(address + @as(i64, @intCast(relocation.offset)), target);
+                    }
+                },
+                .fn_array => |entries| {
+                    for (entries, 0..) |function, j| {
+                        try self.writeMemoryWord(address + @as(i64, @intCast(j * 8)), @intCast(function));
+                    }
+                },
+            }
+        }
     }
 
     /// Read a little-endian integer from the simulator's byte-addressed view
@@ -183,7 +307,7 @@ pub const Simulator = struct {
             .int => |it| it,
             else => {
                 const base_index: u32 = @intCast(byte_address / 8);
-                return self.readSlot(base_index);
+                return self.readMemorySlot(base_index);
             },
         };
         const width = int_type.bits / 8;
@@ -192,7 +316,7 @@ pub const Simulator = struct {
             const current = byte_address + byte_index;
             const slot_index: u32 = @intCast(current / 8);
             const source_shift: u6 = @intCast((current % 8) * 8);
-            const word: u64 = @bitCast(try self.readSlot(slot_index));
+            const word: u64 = @bitCast(try self.readMemorySlot(slot_index));
             const byte: u8 = @truncate(word >> source_shift);
             const result_shift: u6 = @intCast(byte_index * 8);
             raw |= @as(u64, byte) << result_shift;
@@ -215,7 +339,7 @@ pub const Simulator = struct {
             .int => |it| it,
             else => {
                 const base_index: u32 = @intCast(byte_address / 8);
-                return self.writeSlot(base_index, value);
+                return self.writeMemorySlot(base_index, value);
             },
         };
         const width = int_type.bits / 8;
@@ -224,11 +348,11 @@ pub const Simulator = struct {
             const current = byte_address + byte_index;
             const slot_index: u32 = @intCast(current / 8);
             const shift: u6 = @intCast((current % 8) * 8);
-            const old_word: u64 = @bitCast(try self.readSlotOrZero(slot_index));
+            const old_word: u64 = @bitCast(try self.readMemorySlotOrZero(slot_index));
             const byte: u8 = @truncate(source >> @as(u6, @intCast(byte_index * 8)));
             const byte_mask = @as(u64, 0xff) << shift;
             const new_word = (old_word & ~byte_mask) | (@as(u64, byte) << shift);
-            try self.writeSlot(slot_index, @bitCast(new_word));
+            try self.writeMemorySlot(slot_index, @bitCast(new_word));
         }
     }
 
@@ -242,6 +366,9 @@ pub const Simulator = struct {
     /// `ret`.
     pub fn run(self: *Simulator) !void {
         while (true) {
+            if (self.instruction_limit) |limit| {
+                if (self.instructions_executed >= limit) return error.InstructionLimitExceeded;
+            }
             const func = &self.module.functions.items[self.current_func];
             if (self.pc >= func.instructions.items.len) {
                 return error.InvalidBranchTarget;
@@ -257,6 +384,7 @@ pub const Simulator = struct {
                 const frame = self.call_stack.items[frame_idx];
                 self.call_stack.items = self.call_stack.items[0..frame_idx];
                 self.current_func = frame.func;
+                self.rebuildFunctionMaps(self.current_func);
                 self.current_block = frame.block;
                 self.prev_block = frame.prev_block;
                 self.pc = frame.pc;
@@ -479,15 +607,22 @@ pub const Simulator = struct {
                 return .set;
             },
             .call_ptr => {
-                // ops[0] is a fn_value slot: { fn_ptr at +0, env_ptr at +8 }.
-                // In this simulator `func_addr` writes the callee function index
-                // into its slot, and `buildFnValue` stores both words, so the
-                // fn_ptr word holds the callee index.
-                const fv_slot = ops[0];
-                const fn_ptr = try self.readSlot(fv_slot);
+                // A fn value is the address of a { fn_ptr, env_ptr } record.
+                // `func_addr` represents fn_ptr as a function index in the sim.
+                const record = try self.readSlot(ops[0]);
+                const fn_ptr = try self.readMemoryWord(record);
+                const env_ptr = try self.readMemoryWord(record + 8);
                 const callee = @as(usize, @intCast(fn_ptr));
-                try self.enterFrame(callee, ops[1..], result_slot);
-                _ = try self.readSlot(fv_slot + 1); // env_ptr (opaque in sim)
+
+                // call_ptr carries only visible operands; supply the record's
+                // environment as hidden argument zero, matching native codegen.
+                const env_slot = @as(u32, @intCast(self.slots.items.len));
+                try self.writeSlot(env_slot, env_ptr);
+                const args = try self.gpa.alloc(u32, ops.len);
+                defer self.gpa.free(args);
+                args[0] = env_slot;
+                for (ops[1..], 0..) |arg, i| args[i + 1] = arg;
+                try self.enterFrame(callee, args, result_slot);
                 return .set;
             },
             .extern_call => {
@@ -498,12 +633,9 @@ pub const Simulator = struct {
             },
             .alloca => {
                 const size: u32 = if (ops.len == 0) 8 else ops[0];
-                const slots_needed = (size + 7) / 8;
-                const base_index = @as(u32, @intCast(self.slots.items.len));
-                try self.ensureSlot(base_index + slots_needed - 1);
-                const byte_address = base_index * 8;
-                try self.writeSlot(result_slot, @intCast(byte_address));
-                self.traceInst("alloca", result_slot, @intCast(byte_address));
+                const byte_address = try self.allocateMemory(size);
+                try self.writeSlot(result_slot, byte_address);
+                self.traceInst("alloca", result_slot, byte_address);
             },
             .load => {
                 const ptr = try self.readSlot(ops[0]);
@@ -526,18 +658,16 @@ pub const Simulator = struct {
             .malloc => {
                 const size_i64 = try self.readSlot(ops[0]);
                 const size: u32 = @intCast(size_i64);
-                const slots_needed = (size + 7) / 8;
-                const base_index = @as(u32, @intCast(self.slots.items.len));
-                try self.ensureSlot(base_index + slots_needed - 1);
-                const byte_address = base_index * 8;
-                try self.writeSlot(result_slot, @intCast(byte_address));
-                self.traceInst("malloc", result_slot, @intCast(byte_address));
+                const byte_address = try self.allocateMemory(size);
+                try self.writeSlot(result_slot, byte_address);
+                self.traceInst("malloc", result_slot, byte_address);
             },
             .global_addr => {
                 const gidx = @as(usize, @intCast(ops[0]));
-                const gidx_i64: i64 = @intCast(gidx);
-                try self.writeSlot(result_slot, 1000 + gidx_i64);
-                self.traceInst("global_addr", result_slot, 1000 + gidx_i64);
+                if (gidx >= self.global_addresses.len) return error.OutOfBoundsSlot;
+                const address = self.global_addresses[gidx];
+                try self.writeSlot(result_slot, address);
+                self.traceInst("global_addr", result_slot, address);
             },
             .func_addr => {
                 const fidx = @as(usize, @intCast(ops[0]));
@@ -596,6 +726,7 @@ pub const Simulator = struct {
         });
         // Switch to callee frame.
         self.current_func = callee;
+        self.rebuildFunctionMaps(callee);
         self.current_block = 0;
         self.pc = 0;
         self.halted = false;
@@ -749,6 +880,7 @@ pub const SimError = error{
     UnsupportedOpcode,
     MissingBlock,
     InvalidBranchTarget,
+    InstructionLimitExceeded,
     Trap,
     ExternalCallUnimplemented,
     MallocUnimplemented,
@@ -817,6 +949,24 @@ fn buildDenseSwitchModule(gpa: Allocator, use_table: bool) !ir.Module {
         _ = try builder.buildTrap();
     }
     return module;
+}
+
+test "sim instruction budget stops an endless branch" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const void_ty = try builder.addVoidType();
+    const func = try builder.addFunction("spin", void_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    _ = try builder.buildBr(entry);
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+    defer sim.deinit();
+    sim.instruction_limit = 100;
+    try std.testing.expectError(error.InstructionLimitExceeded, sim.run());
+    try std.testing.expectEqual(@as(u64, 100), sim.instructions_executed);
 }
 
 test "sim executes add of two params" {
@@ -974,6 +1124,112 @@ test "sim executes function call" {
     try sim.writeSlot(0, 5);
     try sim.run();
     try std.testing.expectEqual(6, sim.retval);
+}
+
+test "sim memory stores do not overwrite SSA pointers" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+    const func = try builder.addFunction("memory_identity", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const ptr = try builder.buildAllocaBytes(ptr_ty, 8);
+    const value = try builder.buildIntConst(i64_ty, 42);
+    _ = try builder.buildStore(i64_ty, ptr, value);
+    _ = try builder.buildAllocaBytes(ptr_ty, 8);
+    _ = try builder.buildRet(try builder.buildLoad(i64_ty, ptr));
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 42), sim.retval);
+}
+
+test "sim fresh aggregate words read as deterministic zero" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const ptr_ty = try builder.addPointerType(i64_ty);
+    const func = try builder.addFunction("zero_aggregate", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    builder.setCurrentBlock(entry);
+    const record = try builder.buildAllocaBytes(ptr_ty, 16);
+    const offset = try builder.buildIntConst(i64_ty, 8);
+    const payload = try builder.buildPtrAdd(ptr_ty, record, offset);
+    _ = try builder.buildRet(try builder.buildLoad(i64_ty, payload));
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 0), sim.retval);
+    try std.testing.expectEqual(@as(usize, 2), sim.memory.items.len);
+    try std.testing.expect(sim.memory_defined.items[1]);
+}
+
+test "sim branches use physical block starts rather than label order" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+    const func = try builder.addFunction("out_of_order_blocks", i64_ty, 0);
+    builder.setCurrentFunction(func);
+    const entry = try builder.appendBlock();
+    const expected = try builder.appendBlock();
+    const other = try builder.appendBlock();
+
+    builder.setCurrentBlock(entry);
+    const condition = try builder.buildIntConst(i64_ty, 1);
+    _ = try builder.buildCondBr(condition, expected, other);
+    // Append bb2's instructions first so bb1 has a larger first_inst despite
+    // being the earlier logical label.
+    builder.setCurrentBlock(other);
+    _ = try builder.buildRet(try builder.buildIntConst(i64_ty, 2));
+    builder.setCurrentBlock(expected);
+    _ = try builder.buildRet(try builder.buildIntConst(i64_ty, 1));
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(func));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 1), sim.retval);
+}
+
+test "sim branchy callees use their own block maps" {
+    var module = ir.Module.empty;
+    defer module.deinit(std.testing.allocator);
+    var builder = ir.Builder.init(std.testing.allocator, &module);
+    const i64_ty = try builder.addIntType(true, 64);
+
+    const callee = try builder.addFunction("branchy", i64_ty, 1);
+    builder.setCurrentFunction(callee);
+    const callee_entry = try builder.appendBlock();
+    const yes = try builder.appendBlock();
+    const no = try builder.appendBlock();
+    builder.setCurrentBlock(callee_entry);
+    const zero = try builder.buildIntConst(i64_ty, 0);
+    const param = @as(ir.Value, @fromBackingInt(0));
+    const equal = try builder.buildIcmp(.icmp_eq, i64_ty, param, zero);
+    _ = try builder.buildCondBr(equal, yes, no);
+    builder.setCurrentBlock(yes);
+    _ = try builder.buildRet(try builder.buildIntConst(i64_ty, 7));
+    builder.setCurrentBlock(no);
+    _ = try builder.buildRet(try builder.buildIntConst(i64_ty, 9));
+
+    const caller = try builder.addFunction("caller", i64_ty, 0);
+    builder.setCurrentFunction(caller);
+    const caller_entry = try builder.appendBlock();
+    builder.setCurrentBlock(caller_entry);
+    const arg = try builder.buildIntConst(i64_ty, 0);
+    _ = try builder.buildRet(try builder.buildCall(callee, i64_ty, &.{arg}));
+
+    var sim = try Simulator.init(std.testing.allocator, &module, @backingInt(caller));
+    defer sim.deinit();
+    try sim.run();
+    try std.testing.expectEqual(@as(i64, 7), sim.retval);
 }
 
 test "sim evaluates integer conversions" {
