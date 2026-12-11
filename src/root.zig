@@ -10,6 +10,7 @@ pub const sim = @import("sim.zig");
 pub const check_codegen = @import("check_codegen.zig");
 pub const disasm = @import("disasm.zig");
 pub const verify_ir = @import("verify_ir.zig");
+pub const reader = @import("reader.zig");
 pub const ferro = @import("ferro.zig");
 pub const ferro_types = @import("ferro_types.zig");
 pub const ferro_reader = @import("ferro_reader.zig");
@@ -26,6 +27,7 @@ test {
     _ = @import("api.zig");
     _ = @import("sim.zig");
     _ = @import("verify_ir.zig");
+    _ = @import("reader.zig");
     _ = @import("closure_tests.zig");
     _ = @import("check_codegen.zig");
     _ = @import("disasm.zig");

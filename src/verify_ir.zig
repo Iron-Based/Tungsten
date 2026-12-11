@@ -91,6 +91,28 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
         defined_block[@as(usize, p)] = 0;
     }
 
+    // Discover every definition before checking uses. Printed block order is
+    // not necessarily predecessor order, so a valid phi can reference a value
+    // whose defining block appears later in the module.
+    var definition_block: u32 = 0;
+    while (definition_block < func.blocks.items.len) : (definition_block += 1) {
+        const b = &func.blocks.items[@as(usize, definition_block)];
+        var inst_off: u32 = @backingInt(b.first_inst);
+        const inst_end: u32 = inst_off + b.inst_count;
+        while (inst_off < inst_end) : (inst_off += 1) {
+            const inst = func.instructions.items[@as(usize, inst_off)];
+            if (!inst.producesValue()) continue;
+            const result_slot = @as(usize, @intCast(func.param_count + inst_off));
+            const prev = defined_block[result_slot];
+            if (prev == std.math.maxInt(u32)) {
+                defined_block[result_slot] = definition_block;
+            } else if (prev != definition_block) {
+                defined_block[result_slot] = std.math.maxInt(u32) - 1;
+            }
+            value_types[result_slot] = @backingInt(inst.type_idx);
+        }
+    }
+
     var block: u32 = 0;
     while (block < func.blocks.items.len) : (block += 1) {
         const b = &func.blocks.items[@as(usize, block)];
@@ -122,9 +144,12 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
                     const msg = try fmt.allocPrint(self.gpa, "use of undefined slot %{d} at %{d}.{d}", .{ operand, inst_off, o });
                     defer self.gpa.free(msg);
                     try addReport(self, fname, msg, inst_off, o);
-                } else if (operand_block != block and operand_block != std.math.maxInt(u32)) {
-                    // Defined in another block; only legal if consumed by a
-                    // phi whose incoming pair lists this defining block.
+                } else if (operand_block > block and operand_block != std.math.maxInt(u32)) {
+                    // A later-block definition is only legal when consumed by
+                    // a phi whose incoming pair lists that defining block.
+                    // Earlier blocks retain the conservative dominance rule
+                    // described above; the multi-definition sentinel also
+                    // sorts above every real block and therefore requires a phi.
                     if (!isPhiConsumingDefinedBlock(func, inst_off, operand, operand_block)) {
                         const msg = try fmt.allocPrint(self.gpa, "slot %{d} defined in block %{d} used at %{d}.{d} without phi", .{ operand, operand_block, inst_off, o });
                         defer self.gpa.free(msg);
@@ -158,21 +183,6 @@ fn verifyFunction(self: *Verifier, func: *const ir.Function) !void {
 
             if (inst.isTerminator() and inst_off + 1 != inst_end) {
                 try addReport(self, fname, "terminator is not the last instruction in its block", inst_off, std.math.maxInt(u32));
-            }
-
-            // Mark results as defined in this block.
-            if (inst.producesValue()) {
-                const result_slot = @as(usize, @intCast(func.param_count + inst_off));
-                const prev = defined_block[result_slot];
-                if (prev == std.math.maxInt(u32)) {
-                    defined_block[result_slot] = @as(u32, block);
-                } else if (prev != block) {
-                    // Defined in more than one block: requires a phi at some
-                    // use site. We flag at definition; phi-consume checks
-                    // validate each use site individually.
-                    defined_block[result_slot] = std.math.maxInt(u32) - 1; // sentinel: multi-defined
-                }
-                value_types[result_slot] = @backingInt(inst.type_idx);
             }
         }
 
