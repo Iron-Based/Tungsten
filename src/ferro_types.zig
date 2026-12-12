@@ -302,9 +302,13 @@ pub const Kernel32Imports = [_][]const u8{
     "ExitProcess",
     "VirtualAlloc",
     "CreateFileW",
+    "CloseHandle",
+    "GetFileAttributesW",
+    "DeleteFileW",
     "AllocConsole",
     "GetProcessHeap",
     "HeapAlloc",
+    "HeapFree",
 };
 
 /// The DLL that a Windows OS import resolves against.
@@ -338,7 +342,10 @@ pub const pe_entry_stub_size: u64 = 6;
 ///
 /// Two DLLs are recognized on Windows:
 ///   - kernel32: the exact names in `Kernel32Imports` — the classic Win32
-///     console/process entry points the runtime calls directly;
+///     console/process/file/heap entry points the runtime calls directly.
+///     Anything not listed here and not matching an ntdll prefix silently
+///     becomes a `ret` stub when only the runtime archive references it, so
+///     every kernel32 name the runtime uses must be listed;
 ///   - ntdll: `Nt*`/`Zw*`/`Rtl*` prefixes, which is what the runtime's
 ///     Zig-std portions reference (file I/O, heap, activation contexts,
 ///     unwinding). ntdll is the system provider of those names — including
@@ -559,6 +566,12 @@ test "osImportDll classifies kernel32 whitelist names exactly" {
     try testing.expectEqual(OsImportDll.kernel32, osImportDll("GetStdHandle", .windows_x86_64).?);
     try testing.expectEqual(OsImportDll.kernel32, osImportDll("WriteFile", .windows_x86_64).?);
     try testing.expectEqual(OsImportDll.kernel32, osImportDll("ExitProcess", .windows_x86_64).?);
+    // File and heap entry points the runtime archive calls.
+    try testing.expectEqual(OsImportDll.kernel32, osImportDll("CreateFileW", .windows_x86_64).?);
+    try testing.expectEqual(OsImportDll.kernel32, osImportDll("CloseHandle", .windows_x86_64).?);
+    try testing.expectEqual(OsImportDll.kernel32, osImportDll("GetFileAttributesW", .windows_x86_64).?);
+    try testing.expectEqual(OsImportDll.kernel32, osImportDll("DeleteFileW", .windows_x86_64).?);
+    try testing.expectEqual(OsImportDll.kernel32, osImportDll("HeapFree", .windows_x86_64).?);
     // Not on the whitelist: even an Nt-like spelling of a kernel32 name is
     // only an import if it is listed or matches an ntdll prefix.
     try testing.expect(osImportDll("WriteFileEx", .windows_x86_64) == null);
