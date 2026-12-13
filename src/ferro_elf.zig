@@ -1,5 +1,6 @@
 //! Ferro ELF64 executable writer (Linux).
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const ferro_types = @import("ferro_types.zig");
 const MergedImage = ferro_types.MergedImage;
@@ -348,7 +349,30 @@ pub fn writeExecutableElfToFile(
     exe_path: []const u8,
     buf: []u8,
 ) !void {
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = exe_path, .data = buf });
+    const permissions: std.Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else @fromBackingInt(0o755);
+    try std.Io.Dir.cwd().writeFile(io, .{
+        .sub_path = exe_path,
+        .data = buf,
+        .flags = .{ .permissions = permissions },
+    });
+    // Creation permissions do not change an existing file's mode.
+    if (builtin.os.tag != .windows) {
+        try std.Io.Dir.cwd().setFilePermissions(io, exe_path, permissions, .{});
+    }
+}
+
+test "ELF output has executable permissions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fs.path.join(gpa, &.{ ".zig-cache", "tmp", tmp.sub_path[0..], "program" });
+    defer gpa.free(path);
+    var bytes = [_]u8{ 0x7f, 'E', 'L', 'F' };
+    try writeExecutableElfToFile(testing.io, path, &bytes);
+    const stat = try std.Io.Dir.cwd().statFile(testing.io, path, .{});
+    try testing.expect(@backingInt(stat.permissions) & 0o111 != 0);
 }
 
 test "ELF writer emits PT_TLS and initializes TLS before main" {

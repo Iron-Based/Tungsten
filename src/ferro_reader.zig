@@ -594,7 +594,9 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
         } else if (member_data.len >= 4 and std.mem.eql(u8, member_data[0..4], &[_]u8{ 0x7f, 'E', 'L', 'F' })) {
             const member_path = std.fmt.allocPrint(gpa, "{s}[member]", .{path}) catch return error.ObjectReadFailed;
             if (readElfObject(gpa, member_path, member_data)) |member| {
-                try members.append(gpa, member);
+                var borrowed_member = member;
+                borrowed_member.owns_file_bytes = false;
+                try members.append(gpa, borrowed_member);
             } else |err| {
                 gpa.free(member_path);
                 return err;
@@ -619,6 +621,9 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
         .owns_symbol_names = true,
     };
     errdefer obj.deinit(gpa);
+    // The merged object now owns the archive buffer. This also prevents the
+    // outer cleanup from freeing it a second time on a later merge error.
+    owned = false;
 
     // Concatenate section contents.
     var merged_text: []u8 = undefined;
@@ -898,15 +903,13 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
     }
 
     // Release per-member containers now that their data has been merged.
-    // `deinit` frees each member's `file_bytes` (ELF members' section
-    // contents borrow from it too, and they used to leak here); symbol and
-    // relocation names are borrowed, not owned, so they are not freed.
+    // COFF members own their copies; ELF members borrow the archive buffer,
+    // which remains owned by `obj` until its caller destroys it.
     for (members.items) |*m| {
         gpa.free(m.path);
         m.deinit(gpa);
     }
 
-    owned = false;
     return obj;
 }
 
@@ -935,6 +938,38 @@ fn testPutU16(list: *std.ArrayList(u8), gpa: Allocator, v: u16) !void {
     var b: [2]u8 = undefined;
     std.mem.writeInt(u16, &b, v, .little);
     try list.appendSlice(gpa, &b);
+}
+
+/// Build a minimal ELF object with null, section-name, and text sections.
+fn testBuildElfMember() [274]u8 {
+    var bytes: [274]u8 = @splat(0);
+    @memcpy(bytes[0..4], &[_]u8{ 0x7f, 'E', 'L', 'F' });
+    bytes[4] = 2;
+    bytes[5] = 1;
+    bytes[6] = 1;
+    const names = "\x00.shstrtab\x00.text\x00";
+    @memcpy(bytes[64..81], names);
+    bytes[81] = 0xc3;
+
+    std.mem.writeInt(u64, bytes[40..48], 82, .little);
+    std.mem.writeInt(u16, bytes[58..60], 64, .little);
+    std.mem.writeInt(u16, bytes[60..62], 3, .little);
+    std.mem.writeInt(u16, bytes[62..64], 1, .little);
+
+    const shstrtab = 82 + 64;
+    std.mem.writeInt(u32, bytes[shstrtab..][0..4], 1, .little);
+    std.mem.writeInt(u32, bytes[shstrtab + 4 ..][0..4], 3, .little);
+    std.mem.writeInt(u64, bytes[shstrtab + 24 ..][0..8], 64, .little);
+    std.mem.writeInt(u64, bytes[shstrtab + 32 ..][0..8], 17, .little);
+    std.mem.writeInt(u64, bytes[shstrtab + 48 ..][0..8], 1, .little);
+
+    const text = 82 + 128;
+    std.mem.writeInt(u32, bytes[text..][0..4], 11, .little);
+    std.mem.writeInt(u32, bytes[text + 4 ..][0..4], 1, .little);
+    std.mem.writeInt(u64, bytes[text + 24 ..][0..8], 81, .little);
+    std.mem.writeInt(u64, bytes[text + 32 ..][0..8], 1, .little);
+    std.mem.writeInt(u64, bytes[text + 48 ..][0..8], 1, .little);
+    return bytes;
 }
 
 /// Build a minimal COFF object with the section order a Zig-built static
@@ -1052,6 +1087,34 @@ fn testBuildCoffMember(gpa: Allocator) ![]u8 {
     try b.appendSlice(gpa, long_name);
     try b.append(gpa, 0);
     return b.toOwnedSlice(gpa);
+}
+
+test "ELF archive members borrow rather than free archive subslices" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    const member = testBuildElfMember();
+    var lib = std.ArrayList(u8).empty;
+    defer lib.deinit(gpa);
+    try lib.appendSlice(gpa, "!<arch>\n");
+    var hdr: [60]u8 = @splat(' ');
+    @memcpy(hdr[0..5], "elf.o");
+    var size_buf: [10]u8 = undefined;
+    const size_str = try std.fmt.bufPrint(&size_buf, "{d}", .{member.len});
+    @memcpy(hdr[48 .. 48 + size_str.len], size_str);
+    hdr[58] = '`';
+    hdr[59] = '\n';
+    try lib.appendSlice(gpa, &hdr);
+    try lib.appendSlice(gpa, &member);
+
+    const lib_path = "ferro_reader_elf_merge_test.a";
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = lib_path, .data = lib.items });
+    defer std.Io.Dir.cwd().deleteFile(io, lib_path) catch {};
+
+    var obj = try readArchiveObject(io, gpa, lib_path);
+    defer obj.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), obj.sections.items.len);
+    try testing.expectEqualStrings(".text", obj.sections.items[0].name);
+    try testing.expectEqualSlices(u8, &.{0xc3}, obj.sections.items[0].content);
 }
 
 test "archive merge keeps COFF member relocations (1-based section numbers)" {

@@ -452,9 +452,11 @@ pub const Section = struct {
 pub const Object = struct {
     path: []const u8,
     format: ObjectFormat,
-    /// Owned buffer that all section contents and symbol/relocation name
-    /// slices borrow from.
+    /// Backing buffer for section contents and symbol/relocation names.
+    /// Direct objects and merged archive objects own it; ELF archive members
+    /// borrow subslices of their containing archive instead.
     file_bytes: []u8,
+    owns_file_bytes: bool = true,
     sections: std.ArrayList(Section),
     symbols: std.ArrayList(Symbol),
     relocations: std.ArrayList(Relocation),
@@ -477,7 +479,7 @@ pub const Object = struct {
         if (self.owned_text) |buf| gpa.free(buf);
         if (self.owned_data) |buf| gpa.free(buf);
         if (self.owned_tls) |buf| gpa.free(buf);
-        gpa.free(self.file_bytes);
+        if (self.owns_file_bytes) gpa.free(self.file_bytes);
         self.sections.deinit(gpa);
         self.symbols.deinit(gpa);
         self.relocations.deinit(gpa);
