@@ -472,6 +472,169 @@ fn linkProgramWithRuntime(
     try writeExecutable(&image, exe_path, options, gpa, io);
 }
 
+fn isSharedArchiveSymbol(name: []const u8) bool {
+    return std.mem.startsWith(u8, name, "wfr_std_") or
+        std.mem.startsWith(u8, name, "wfr_abi_host_") or
+        std.mem.eql(u8, name, "_tls_index");
+}
+
+fn dupeArchiveSymbolName(gpa: Allocator, archive_index: usize, name: []const u8, renamed_names: *const std.StringHashMap(void)) ![]const u8 {
+    // Independent Zig archives reuse compiler-generated local names and global
+    // std helper specializations. Preserve unique/public names, but make every
+    // colliding private identity unique across the archive set.
+    if (renamed_names.contains(name)) return std.fmt.allocPrint(gpa, "{d}${s}", .{ archive_index, name });
+    return gpa.dupe(u8, name);
+}
+
+/// Merge archive objects already normalized by `readArchiveObject`. Their
+/// relocation section indices are canonical (1 = text, 2 = data, 3 = TLS), so
+/// rebasing them does not require the original per-member section tables.
+fn mergeCanonicalArchives(gpa: Allocator, path: []const u8, archives: []const Object) !Object {
+    if (archives.len == 0) return error.ObjectReadFailed;
+
+    var text_size: u64 = 0;
+    var data_size: u64 = 0;
+    var bss_size: u64 = 0;
+    var tls_size: u64 = 0;
+    var tbss_size: u64 = 0;
+    var tls_alignment: u64 = 8;
+    var tbss_alignment: u64 = 8;
+    for (archives) |*archive| {
+        if (archive.format != archives[0].format) return error.ObjectReadFailed;
+        text_size += sectionSize(archive, ".text");
+        data_size += sectionSize(archive, ".data");
+        bss_size += sectionSize(archive, ".bss");
+        for (archive.sections.items) |section| {
+            if (std.mem.eql(u8, section.name, ".tls")) {
+                tls_alignment = @max(tls_alignment, @max(8, section.alignment));
+                tls_size = std.mem.alignForward(u64, tls_size, @max(8, section.alignment));
+                tls_size += section.size;
+            } else if (std.mem.eql(u8, section.name, ".tbss")) {
+                tbss_alignment = @max(tbss_alignment, @max(8, section.alignment));
+                tbss_size = std.mem.alignForward(u64, tbss_size, @max(8, section.alignment));
+                tbss_size += section.size;
+            }
+        }
+    }
+
+    var merged = Object{
+        .path = path,
+        .format = archives[0].format,
+        .file_bytes = try gpa.alloc(u8, 0),
+        .sections = .empty,
+        .symbols = .empty,
+        .relocations = .empty,
+        .owns_symbol_names = true,
+    };
+    errdefer merged.deinit(gpa);
+    merged.owned_text = try gpa.alloc(u8, @intCast(text_size));
+    merged.owned_data = try gpa.alloc(u8, @intCast(data_size));
+    merged.owned_tls = try gpa.alloc(u8, @intCast(tls_size));
+    @memset(merged.owned_tls.?, 0);
+
+    const text = merged.owned_text.?;
+    const data = merged.owned_data.?;
+    const tls = merged.owned_tls.?;
+    var empty: [0]u8 = undefined;
+    try merged.sections.append(gpa, .{ .name = ".text", .offset = 0, .size = text_size, .flags = 0, .type_ = 0, .content = text });
+    try merged.sections.append(gpa, .{ .name = ".data", .offset = 0, .size = data_size, .flags = 0, .type_ = 0, .content = data });
+    try merged.sections.append(gpa, .{ .name = ".bss", .offset = 0, .size = bss_size, .flags = 0, .type_ = 0, .content = empty[0..] });
+    if (tls_size > 0) {
+        try merged.sections.append(gpa, .{ .name = ".tls", .offset = 0, .size = tls_size, .flags = 0, .type_ = 0, .alignment = tls_alignment, .content = tls });
+    }
+    if (tbss_size > 0) {
+        try merged.sections.append(gpa, .{ .name = ".tbss", .offset = 0, .size = tbss_size, .flags = 0, .type_ = 0, .alignment = tbss_alignment, .content = empty[0..] });
+    }
+
+    var text_base: u64 = 0;
+    var data_base: u64 = 0;
+    var bss_base: u64 = 0;
+    var tls_base: u64 = 0;
+    var tbss_base: u64 = 0;
+    for (archives, 0..) |*archive, archive_index| {
+        var local_names = std.StringHashMap(void).init(gpa);
+        defer local_names.deinit();
+        for (archive.symbols.items) |symbol| {
+            if (symbol.binding == .local) try local_names.put(symbol.name, {});
+        }
+
+        var archive_tls_alignment: u64 = 8;
+        var archive_tbss_alignment: u64 = 8;
+        for (archive.sections.items) |section| {
+            if (std.mem.eql(u8, section.name, ".tls")) {
+                archive_tls_alignment = @max(8, section.alignment);
+            } else if (std.mem.eql(u8, section.name, ".tbss")) {
+                archive_tbss_alignment = @max(8, section.alignment);
+            }
+        }
+        tls_base = std.mem.alignForward(u64, tls_base, archive_tls_alignment);
+        tbss_base = std.mem.alignForward(u64, tbss_base, archive_tbss_alignment);
+
+        const archive_text = sectionContent(archive, 1) orelse return error.ObjectReadFailed;
+        const archive_data = sectionContent(archive, 2) orelse empty[0..];
+        @memcpy(text[@intCast(text_base)..@intCast(text_base + archive_text.len)], archive_text);
+        @memcpy(data[@intCast(data_base)..@intCast(data_base + archive_data.len)], archive_data);
+        if (sectionContent(archive, 3)) |archive_tls| {
+            @memcpy(tls[@intCast(tls_base)..@intCast(tls_base + archive_tls.len)], archive_tls);
+        }
+
+        for (archive.symbols.items) |symbol| {
+            var section: ?[]const u8 = null;
+            var value: u64 = 0;
+            if (symbol.section) |symbol_section| {
+                if (std.mem.eql(u8, symbol_section, ".text")) {
+                    section = ".text";
+                    value = text_base + symbol.value;
+                } else if (std.mem.eql(u8, symbol_section, ".data")) {
+                    section = ".data";
+                    value = data_base + symbol.value;
+                } else if (std.mem.eql(u8, symbol_section, ".bss")) {
+                    section = ".bss";
+                    value = bss_base + symbol.value;
+                } else if (std.mem.eql(u8, symbol_section, ".tls")) {
+                    section = ".tls";
+                    value = tls_base + symbol.value;
+                } else if (std.mem.eql(u8, symbol_section, ".tbss")) {
+                    section = ".tbss";
+                    value = tbss_base + symbol.value;
+                } else {
+                    continue;
+                }
+            }
+            try merged.symbols.append(gpa, .{
+                .name = try dupeArchiveSymbolName(gpa, archive_index, symbol.name, &local_names),
+                .section = section,
+                .value = value,
+                .size = symbol.size,
+                .binding = symbol.binding,
+            });
+        }
+
+        for (archive.relocations.items) |relocation| {
+            const offset_base = switch (relocation.section_idx) {
+                1 => text_base,
+                2 => data_base,
+                3 => tls_base,
+                else => return error.ObjectReadFailed,
+            };
+            try merged.relocations.append(gpa, .{
+                .section_idx = relocation.section_idx,
+                .offset = offset_base + relocation.offset,
+                .symbol = try dupeArchiveSymbolName(gpa, archive_index, relocation.symbol, &local_names),
+                .kind = relocation.kind,
+                .addend = relocation.addend,
+            });
+        }
+
+        text_base += archive_text.len;
+        data_base += archive_data.len;
+        bss_base += sectionSize(archive, ".bss");
+        tls_base += sectionSize(archive, ".tls");
+        tbss_base += sectionSize(archive, ".tbss");
+    }
+    return merged;
+}
+
 /// Link separate Tungsten-emitted module objects and the Wolframite runtime.
 pub fn linkObjects(
     io: std.Io,
@@ -481,7 +644,27 @@ pub fn linkObjects(
     exe_path: []const u8,
     options: LinkOptions,
 ) !void {
+    return linkObjectsWithArchives(io, gpa, object_paths, &.{runtime_lib}, exe_path, options);
+}
+
+/// Test-only wrapper exposing the multi-archive merge.
+pub fn mergeCanonicalArchivesForTest(gpa: Allocator, archives: []const Object) !Object {
+    return mergeCanonicalArchives(gpa, "test-merged", archives);
+}
+
+/// Link program objects with one or more runtime/toolchain archives. A single
+/// entry retains `readObject`'s object-or-archive behavior; multiple entries
+/// must be platform archives and are merged before symbol resolution.
+pub fn linkObjectsWithArchives(
+    io: std.Io,
+    gpa: Allocator,
+    object_paths: []const []const u8,
+    archive_paths: []const []const u8,
+    exe_path: []const u8,
+    options: LinkOptions,
+) !void {
     if (object_paths.len == 0) return error.ObjectMissing;
+    if (archive_paths.len == 0) return error.RuntimeLibMissing;
 
     var objects = std.ArrayList(Object).empty;
     defer {
@@ -494,7 +677,23 @@ pub fn linkObjects(
 
     var program = try mergeProgramObjects(gpa, exe_path, objects.items);
     defer program.deinit(gpa);
-    var runtime = try readObject(io, gpa, runtime_lib);
+
+    if (archive_paths.len == 1) {
+        var runtime = try readObject(io, gpa, archive_paths[0]);
+        defer runtime.deinit(gpa);
+        try linkProgramWithRuntime(io, gpa, &program, &runtime, exe_path, options);
+        return;
+    }
+
+    var archives = std.ArrayList(Object).empty;
+    defer {
+        for (archives.items) |*archive| archive.deinit(gpa);
+        archives.deinit(gpa);
+    }
+    for (archive_paths) |archive_path| {
+        try archives.append(gpa, try readArchiveObject(io, gpa, archive_path));
+    }
+    var runtime = try mergeCanonicalArchives(gpa, exe_path, archives.items);
     defer runtime.deinit(gpa);
     try linkProgramWithRuntime(io, gpa, &program, &runtime, exe_path, options);
 }

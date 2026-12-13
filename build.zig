@@ -76,6 +76,21 @@ pub fn build(b: *std.Build) void {
     // by passing `--prefix` or `-p`.
     b.installArtifact(exe);
 
+    // C-ABI archive for non-Zig frontends. Its only unresolved runtime
+    // dependencies are the wfr_std allocation entry points used by host.zig.
+    const host_lib = b.addLibrary(.{
+        .name = "wfr_abi_host",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/host.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = false,
+        }),
+        .use_llvm = false,
+    });
+    b.installArtifact(host_lib);
+
     // This creates a top level step. Top level steps have a name and can be
     // invoked by name when running `zig build` (e.g. `zig build run`).
     // This will evaluate the `run` step rather than the default step.
