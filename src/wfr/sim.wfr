@@ -986,9 +986,7 @@ fn execute_instruction(sim: &mut Simulator, mod: &ir.IrModule, func: ir.Function
         let op1 = operand(func, inst, 1)
         let a = read_slot(sim, op0)
         let b = read_slot(sim, op1)
-        let fa: f64 = unsafe { a as f64 }
-        let fb: f64 = unsafe { b as f64 }
-        let taken = fcmp_result(opcode, fa, fb)
+        let taken = fcmp_result(opcode, a, b)
         let result: i64 = if taken { 1 as i64 } else { 0 as i64 }
         write_slot(sim, result_slot, result)
         let name = "fcmp_" + fcmp_spelling(opcode)
@@ -1219,7 +1217,7 @@ fn eval_conversion(sim: &mut Simulator, mod: &ir.IrModule, opcode: u8, src_slot:
     if opcode == ir.fptosi_opcode() {
         let f: f64 = unsafe { raw as f64 }
         // x86 cvttsd2si: NaN and out-of-range inputs yield 0x8000...0.
-        if f != f {
+        if is_nan_bits(raw) {
             return indefinite_integer()
         }
         if f >= 9223372036854775808.0 {
@@ -1309,7 +1307,23 @@ fn icmp_result(opcode: u8, a: i64, b: i64) -> bool {
     return false
 }
 
-fn fcmp_result(opcode: u8, a: f64, b: f64) -> bool {
+// NaN detection from the bit pattern: float compares with NaN do not follow
+// the IEEE unordered semantics in the backend, so predicates that need them
+// classify the bits first.
+fn is_nan_bits(raw: i64) -> bool {
+    let bits = raw as u64
+    let exponent = (bits / pow2(52)) % 2048
+    let fraction = bits % pow2(52)
+    return exponent == 2047 && fraction != 0
+}
+
+fn fcmp_result(opcode: u8, a_bits: i64, b_bits: i64) -> bool {
+    let a: f64 = unsafe { a_bits as f64 }
+    let b: f64 = unsafe { b_bits as f64 }
+    if is_nan_bits(a_bits) || is_nan_bits(b_bits) {
+        // Zig's `a != b` is true for NaN; every ordered predicate is false.
+        return opcode == ir.fcmp_one_opcode()
+    }
     if opcode == ir.fcmp_oeq_opcode() { return a == b }
     if opcode == ir.fcmp_one_opcode() { return a != b }
     if opcode == ir.fcmp_olt_opcode() { return a < b }
@@ -1321,7 +1335,7 @@ fn fcmp_result(opcode: u8, a: f64, b: f64) -> bool {
 
 // ---------------------------------------------------------------------------
 // Bit arithmetic (the backend's shift support is incomplete, so every shift
-// is a multiply/divide loop; counts are masked to 6 bits like the machine).
+// is a multiply/divide loop; out-of-range counts fail like the seed's u6 cast).
 // ---------------------------------------------------------------------------
 
 fn pow2(bits: u32) -> u64 {

@@ -193,7 +193,7 @@ test "signed shr is arithmetic and shl wraps" {
     assert(outcome.retval == -20)
 }
 
-test "fptosi truncates toward zero and traps to the indefinite value" {
+test "fptosi truncates toward zero" {
     // 3.9 -> 3, -3.9 -> -3.
     let source = "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = f64\ntype %t1 = i64\n\nfn @main() {\n  .return-type %t1\n  .param-count 0\n  bb0:\n    %0 = fconst 0x400f333333333333 : %t0\n    %1 = fptosi %0 : %t1\n    ret %1\n}\n\n"
     mut mod = ir.new(ir.linux_target())
@@ -211,7 +211,9 @@ test "fptosi truncates toward zero and traps to the indefinite value" {
     assert(outcome2.status == sim.status_ok())
     assert(outcome2.retval == -3)
 
-    // NaN and out-of-range inputs yield the x86 "integer indefinite" value.
+}
+
+test "fptosi yields the indefinite value for NaN" {
     let specials = "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = f64\ntype %t1 = i64\n\nfn @main() {\n  .return-type %t1\n  .param-count 0\n  bb0:\n    %0 = fconst 0x7ff8000000000000 : %t0\n    %1 = fptosi %0 : %t1\n    ret %1\n}\n\n"
     mut mod3 = ir.new(ir.linux_target())
     { assert(parse_inline(specials, &mut mod3)) }
@@ -220,7 +222,9 @@ test "fptosi truncates toward zero and traps to the indefinite value" {
     assert(outcome3.status == sim.status_ok())
     assert(outcome3.retval == 0 - 9223372036854775807 - 1)
 
-    // Exactly -2^63 stays representable.
+}
+
+test "fptosi keeps exactly -2^63" {
     let min_value = "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = f64\ntype %t1 = i64\n\nfn @main() {\n  .return-type %t1\n  .param-count 0\n  bb0:\n    %0 = fconst 0xc3e0000000000000 : %t0\n    %1 = fptosi %0 : %t1\n    ret %1\n}\n\n"
     mut mod4 = ir.new(ir.linux_target())
     { assert(parse_inline(min_value, &mut mod4)) }

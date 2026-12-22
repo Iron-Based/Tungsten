@@ -1,6 +1,7 @@
 // x86-64 emission parity: every manifest case runs its `.wfir` input through
 // the Wolframite emitter and must reproduce the seed's machine-code record
-// byte for byte: text/data bytes, symbol table, and relocations.
+// byte for byte: text/data bytes, symbol table, and relocations. The record is
+// the disassembler's whole input, so record parity is disasm parity.
 //
 // The manifest is one `case-id input-path` pair per line; the expected record
 // is tests/parity/x86/expected/<case-id>.txt, produced by

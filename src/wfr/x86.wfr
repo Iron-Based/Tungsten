@@ -1,7 +1,8 @@
-// x86-64 emission core (the seed's libs/backend/src/x86/codegen.zig): frame layout,
-// the byte encoder, integer ALU, loads/stores, branches and calls. Every SSA
-// value lives in one 8-byte stack slot and rax/rdx/xmm0 are the only scratch
-// registers, mirroring the seed's register assignment byte for byte.
+// x86-64 emission (the seed's libs/backend/src/x86/codegen.zig): frame layout,
+// the byte encoder, integer ALU, loads/stores, conversions, scalar floats,
+// branches, table switches and calls. Every SSA value lives in one 8-byte stack
+// slot and rax/rdx/xmm0 are the only scratch registers, mirroring the seed's
+// register assignment byte for byte.
 
 import ir
 import lib::list
@@ -17,6 +18,10 @@ let reloc_addr64: u8 = 1
 let status_ok_value: u8 = 0
 let status_unsupported_opcode_value: u8 = 1
 let status_unsupported_int_width_value: u8 = 2
+let status_unsupported_float_type_value: u8 = 3
+let status_unsupported_conversion_value: u8 = 4
+let status_invalid_table_switch_value: u8 = 5
+let status_table_switch_out_of_range_value: u8 = 6
 
 fn status_ok() -> u8 { return status_ok_value }
 fn status_unsupported_opcode() -> u8 { return status_unsupported_opcode_value }
@@ -26,6 +31,10 @@ fn status_name(status: u8) -> String {
     if status == status_ok_value { return "ok" }
     if status == status_unsupported_opcode_value { return "UnsupportedOpcode" }
     if status == status_unsupported_int_width_value { return "UnsupportedIntWidth" }
+    if status == status_unsupported_float_type_value { return "UnsupportedFloatType" }
+    if status == status_unsupported_conversion_value { return "UnsupportedConversion" }
+    if status == status_invalid_table_switch_value { return "InvalidTableSwitch" }
+    if status == status_table_switch_out_of_range_value { return "TableSwitchOutOfRange" }
     return "Unknown"
 }
 
@@ -58,6 +67,18 @@ struct BranchPatch {
     target: u32,
 }
 
+// A table switch whose dispatch bytes are emitted but whose jump table waits
+// for the end of the function. `stub_start`/`stub_count` index the shared stub
+// list; each stub resolves phis then jumps to its target.
+struct TableSwitch {
+    ops_start: u32,
+    ops_len: u32,
+    current_block: u32,
+    lea_disp_site: u32,
+    stub_start: u32,
+    stub_count: u32,
+}
+
 // Emission state. All lists are flat region-owned descriptors.
 struct CodeGen {
     param_count: u32,
@@ -73,6 +94,12 @@ struct CodeGen {
     branch_patches_data: usize,
     branch_patches_len: usize,
     branch_patches_capacity: usize,
+    table_switches_data: usize,
+    table_switches_len: usize,
+    table_switches_capacity: usize,
+    stub_offsets_data: usize,
+    stub_offsets_len: usize,
+    stub_offsets_capacity: usize,
     text_data: usize,
     text_len: usize,
     text_capacity: usize,
@@ -133,6 +160,26 @@ fn set_branch_patches(cg: &mut CodeGen, items: list.List[BranchPatch]) {
     cg.branch_patches_data = items.data
     cg.branch_patches_len = items.len
     cg.branch_patches_capacity = items.capacity
+}
+
+fn table_switches_of(cg: &CodeGen) -> list.List[TableSwitch] {
+    return list.List[TableSwitch]{ .data = cg.table_switches_data, .len = cg.table_switches_len, .capacity = cg.table_switches_capacity }
+}
+
+fn set_table_switches(cg: &mut CodeGen, items: list.List[TableSwitch]) {
+    cg.table_switches_data = items.data
+    cg.table_switches_len = items.len
+    cg.table_switches_capacity = items.capacity
+}
+
+fn stub_offsets_of(cg: &CodeGen) -> list.List[u32] {
+    return list.List[u32]{ .data = cg.stub_offsets_data, .len = cg.stub_offsets_len, .capacity = cg.stub_offsets_capacity }
+}
+
+fn set_stub_offsets(cg: &mut CodeGen, items: list.List[u32]) {
+    cg.stub_offsets_data = items.data
+    cg.stub_offsets_len = items.len
+    cg.stub_offsets_capacity = items.capacity
 }
 
 fn text_of(cg: &CodeGen) -> list.List[u8] {
@@ -204,6 +251,12 @@ fn empty_codegen() -> CodeGen {
         .branch_patches_data = 0,
         .branch_patches_len = 0,
         .branch_patches_capacity = 0,
+        .table_switches_data = 0,
+        .table_switches_len = 0,
+        .table_switches_capacity = 0,
+        .stub_offsets_data = 0,
+        .stub_offsets_len = 0,
+        .stub_offsets_capacity = 0,
         .text_data = 0,
         .text_len = 0,
         .text_capacity = 0,
@@ -630,6 +683,41 @@ fn is_icmp(opcode: u8) -> bool {
     return opcode >= ir.icmp_eq_opcode() && opcode <= ir.icmp_uge_opcode()
 }
 
+fn is_float_binop(opcode: u8) -> bool {
+    return opcode == ir.fadd_opcode() || opcode == ir.fsub_opcode() || opcode == ir.fmul_opcode() || opcode == ir.fdiv_opcode()
+}
+
+fn is_fcmp(opcode: u8) -> bool {
+    return opcode >= ir.fcmp_oeq_opcode() && opcode <= ir.fcmp_oge_opcode()
+}
+
+fn fcmp_setcc(opcode: u8) -> u8 {
+    if opcode == ir.fcmp_oeq_opcode() { return 0x94 }
+    if opcode == ir.fcmp_one_opcode() { return 0x95 }
+    if opcode == ir.fcmp_olt_opcode() { return 0x92 }
+    if opcode == ir.fcmp_ole_opcode() { return 0x96 }
+    if opcode == ir.fcmp_ogt_opcode() { return 0x97 }
+    return 0x93
+}
+
+fn is_conversion(opcode: u8) -> bool {
+    return opcode >= ir.sext_opcode() && opcode <= ir.bitcast_opcode()
+}
+
+// SSE prefix for a scalar float width: f64 uses movsd, everything else movss.
+fn sse_prefix(bits: u32) -> u8 {
+    if bits == 64 { return 0xf2 }
+    return 0xf3
+}
+
+// Strict prefix used where the seed's floatPrefix rejects unsupported widths.
+fn strict_float_prefix(cg: &mut CodeGen, bits: u32) -> u8 {
+    if bits == 64 { return 0xf2 }
+    if bits == 32 { return 0xf3 }
+    fail(cg, status_unsupported_float_type_value)
+    return 0
+}
+
 // ---------------------------------------------------------------------------
 // Type-directed memory access
 // ---------------------------------------------------------------------------
@@ -979,6 +1067,90 @@ fn emit_icmp(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_id
     store_rax(cg, r)
 }
 
+fn float_bits_of(mod: &ir.IrModule, type_idx: u32) -> u32 {
+    let t = type_at(mod, type_idx)
+    if t.kind == ir.float_type_kind() { return t.bits }
+    return 0
+}
+
+fn emit_fconst(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let lo = operand(func, inst, 0) as u64
+    let hi = operand(func, inst, 1) as u64
+    let bits = hi * half + lo
+    let r = value_off(&cg.*, value_idx)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0xb8)
+    emit_i64(cg, bits as i64)
+    // movq xmm0, rax: the 64-bit form needs the operand-size and REX.W
+    // prefixes; without them 0f 6e is the 32-bit movd.
+    emit_byte(cg, 0x66)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0x6e)
+    emit_byte(cg, 0xc0)
+    store_xmm0(cg, 0xf2, r)
+}
+
+fn float_binop_mnemonic(opcode: u8) -> u8 {
+    if opcode == ir.fadd_opcode() { return 0x58 }
+    if opcode == ir.fsub_opcode() { return 0x5c }
+    if opcode == ir.fmul_opcode() { return 0x59 }
+    return 0x5e
+}
+
+fn emit_float_binop(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32, opcode: u8) {
+    let r = value_off(&cg.*, value_idx)
+    let a = value_off(&cg.*, operand(func, inst, 0))
+    let b = value_off(&cg.*, operand(func, inst, 1))
+    let mv = sse_prefix(float_bits_of(mod, inst.type_idx))
+    load_xmm0(cg, mv, a)
+    // mov xmm1, [rbp + b] (modrm 0x8d = mod=10, reg=xmm1, r/m=rbp)
+    emit_byte(cg, mv)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0x10)
+    emit_byte(cg, 0x8d)
+    emit_i32(cg, b)
+    // op xmm0, xmm1 (modrm 0xc1; 0xc0 would name xmm0 twice)
+    emit_byte(cg, mv)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, float_binop_mnemonic(opcode))
+    emit_byte(cg, 0xc1)
+    store_xmm0(cg, mv, r)
+}
+
+fn emit_fcmp(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32, opcode: u8) {
+    let r = value_off(&cg.*, value_idx)
+    let a = value_off(&cg.*, operand(func, inst, 0))
+    let b = value_off(&cg.*, operand(func, inst, 1))
+    let bits = float_bits_of(mod, inst.type_idx)
+    let mv = sse_prefix(bits)
+    load_xmm0(cg, mv, a)
+    // ucomisd/ucomiss xmm0, [rbp + b]: the ordered comparison.
+    if bits == 64 {
+        emit_byte(cg, 0x66)
+        emit_byte(cg, 0x0f)
+        emit_byte(cg, 0x2e)
+    } else {
+        emit_byte(cg, 0x0f)
+        emit_byte(cg, 0x2f)
+    }
+    emit_byte(cg, 0x85)
+    emit_i32(cg, b)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, fcmp_setcc(opcode))
+    emit_byte(cg, 0xc0)
+    // setnp dl: PF clear only when ordered, so NaN compares false everywhere.
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0x9b)
+    emit_byte(cg, 0xc2)
+    emit_byte(cg, 0x22)
+    emit_byte(cg, 0xc2)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0xb6)
+    emit_byte(cg, 0xc0)
+    store_rax(cg, r)
+}
+
 fn emit_alloca(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
     let r = value_off(&cg.*, value_idx)
     let data_off = alloca_offset(&cg.*, value_idx - cg.param_count)
@@ -1007,6 +1179,218 @@ fn emit_store(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.I
     emit_byte(cg, 0x95)
     emit_i32(cg, val)
     emit_store_memory(cg, mod, inst.type_idx)
+}
+
+// The type recorded for the instruction defining `value`, or no_index when
+// unknown (parameters carry no type in the IR).
+fn source_type_of(func: ir.Function, value: u32, param_count: u32) -> u32 {
+    if value < param_count { return ir.no_index_value() }
+    let inst_idx = value - param_count
+    let insts = instructions_of(func)
+    if inst_idx as usize >= insts.len { return ir.no_index_value() }
+    let inst = list.read_at[ir.Instruction](insts.data, inst_idx as usize)
+    return inst.type_idx
+}
+
+// Source width in bits for an integer conversion operand; unknown types
+// (parameters) are treated as full 64-bit values.
+fn source_int_bits(mod: &ir.IrModule, src_type: u32) -> u32 {
+    if src_type == ir.no_index_value() { return 64 }
+    let t = type_at(mod, src_type)
+    if t.kind == ir.int_type_kind() { return t.bits }
+    return 64
+}
+
+// SSE prefix for a conversion's source operand; non-float sources fall back
+// to the canonical f64 form, matching the seed.
+fn source_float_prefix(cg: &mut CodeGen, mod: &ir.IrModule, src_type: u32) -> u8 {
+    if src_type == ir.no_index_value() { return 0xf2 }
+    let t = type_at(mod, src_type)
+    if t.kind == ir.float_type_kind() { return strict_float_prefix(cg, t.bits) }
+    return 0xf2
+}
+
+fn source_float_bits(mod: &ir.IrModule, src_type: u32) -> u32 {
+    if src_type == ir.no_index_value() { return 64 }
+    let t = type_at(mod, src_type)
+    if t.kind == ir.float_type_kind() { return t.bits }
+    return 64
+}
+
+fn result_float_bits(mod: &ir.IrModule, type_idx: u32) -> u32 {
+    let t = type_at(mod, type_idx)
+    if t.kind == ir.float_type_kind() { return t.bits }
+    return 64
+}
+
+// The seed's floatPrefix: the result type must be a supported float.
+fn strict_result_float_prefix(cg: &mut CodeGen, mod: &ir.IrModule, type_idx: u32) -> u8 {
+    let t = type_at(mod, type_idx)
+    if t.kind != ir.float_type_kind() {
+        fail(cg, status_unsupported_float_type_value)
+        return 0
+    }
+    return strict_float_prefix(cg, t.bits)
+}
+
+fn emit_conversion(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32, opcode: u8) {
+    let r = value_off(&cg.*, value_idx)
+    let src_value = operand(func, inst, 0)
+    let a = value_off(&cg.*, src_value)
+    let src_type = source_type_of(func, src_value, cg.param_count)
+
+    if opcode == ir.sext_opcode() || opcode == ir.zext_opcode() {
+        load_rax(cg, a)
+        let src_bits = source_int_bits(mod, src_type)
+        if opcode == ir.sext_opcode() {
+            if src_bits == 8 {
+                // movsx rax, al
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x0f)
+                emit_byte(cg, 0xbe)
+                emit_byte(cg, 0xc0)
+            } else if src_bits == 16 {
+                // movsx rax, ax
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x0f)
+                emit_byte(cg, 0xbf)
+                emit_byte(cg, 0xc0)
+            } else if src_bits == 32 {
+                // movsxd rax, eax
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x63)
+                emit_byte(cg, 0xc0)
+            } else {
+                // mov rax, rax (already sign-extended in the slot)
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x89)
+                emit_byte(cg, 0xc0)
+            }
+        } else {
+            if src_bits == 8 {
+                // movzx rax, al
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x0f)
+                emit_byte(cg, 0xb6)
+                emit_byte(cg, 0xc0)
+            } else if src_bits == 16 {
+                // movzx rax, ax
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x0f)
+                emit_byte(cg, 0xb7)
+                emit_byte(cg, 0xc0)
+            } else if src_bits == 32 {
+                // mov eax, eax (zeroes the upper half)
+                emit_byte(cg, 0x89)
+                emit_byte(cg, 0xc0)
+            }
+        }
+        store_rax(cg, r)
+        return
+    }
+
+    if opcode == ir.trunc_opcode() {
+        load_rax(cg, a)
+        let t = type_at(mod, inst.type_idx)
+        if t.kind != ir.int_type_kind() {
+            fail(cg, status_unsupported_conversion_value)
+        } else if t.bits < 64 {
+            if t.signed != 0 {
+                // movsx/movsxd: take the low bits and sign-extend.
+                if t.bits == 8 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xbe)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 16 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xbf)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 32 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x63)
+                    emit_byte(cg, 0xc0)
+                } else {
+                    fail(cg, status_unsupported_int_width_value)
+                }
+            } else {
+                // movzx/mov eax: take the low bits and zero-extend.
+                if t.bits == 8 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xb6)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 16 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xb7)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 32 {
+                    emit_byte(cg, 0x89)
+                    emit_byte(cg, 0xc0)
+                } else {
+                    fail(cg, status_unsupported_int_width_value)
+                }
+            }
+        }
+        store_rax(cg, r)
+        return
+    }
+
+    if opcode == ir.fptosi_opcode() {
+        let prefix = source_float_prefix(cg, mod, src_type)
+        if prefix != 0 {
+            load_xmm0(cg, prefix, a)
+            // cvttsd2si/cvttss2si rax, xmm0 (truncate toward zero)
+            emit_byte(cg, prefix)
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x0f)
+            emit_byte(cg, 0x2c)
+            emit_byte(cg, 0xc0)
+            store_rax(cg, r)
+        }
+        return
+    }
+
+    if opcode == ir.sitofp_opcode() {
+        let prefix = strict_result_float_prefix(cg, mod, inst.type_idx)
+        if prefix != 0 {
+            // cvtsi2sd/cvtsi2ss xmm0, qword [rbp + src]
+            emit_byte(cg, prefix)
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x0f)
+            emit_byte(cg, 0x2a)
+            emit_byte(cg, 0x85)
+            emit_i32(cg, a)
+            store_xmm0(cg, prefix, r)
+        }
+        return
+    }
+
+    if opcode == ir.fptrunc_opcode() || opcode == ir.fpext_opcode() {
+        let src_prefix = source_float_prefix(cg, mod, src_type)
+        let dst_prefix = strict_result_float_prefix(cg, mod, inst.type_idx)
+        let src_bits = source_float_bits(mod, src_type)
+        let dst_bits = result_float_bits(mod, inst.type_idx)
+        if src_prefix != 0 && dst_prefix != 0 {
+            load_xmm0(cg, src_prefix, a)
+            if src_bits != dst_bits {
+                // cvtsd2ss/cvtss2sd: the prefix follows the source type.
+                emit_byte(cg, src_prefix)
+                emit_byte(cg, 0x0f)
+                emit_byte(cg, 0x5a)
+                emit_byte(cg, 0xc0)
+            }
+            store_xmm0(cg, dst_prefix, r)
+        }
+        return
+    }
+
+    // inttoptr, ptrtoint, bitcast: slot-level reinterpretations copy the raw
+    // 64 bits.
+    load_rax(cg, a)
+    store_rax(cg, r)
 }
 
 fn emit_ptr_add(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
@@ -1230,8 +1614,17 @@ fn emit_instruction(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst
     if opcode == ir.iconst_opcode() {
         emit_iconst(cg, func, inst, value_idx)
         return
-    }    if is_int_binop(opcode) {
+    }
+    if opcode == ir.fconst_opcode() {
+        emit_fconst(cg, func, inst, value_idx)
+        return
+    }
+    if is_int_binop(opcode) {
         emit_int_binop(cg, func, inst, value_idx, opcode)
+        return
+    }
+    if is_float_binop(opcode) {
+        emit_float_binop(cg, mod, func, inst, value_idx, opcode)
         return
     }
     if is_divrem(opcode) {
@@ -1244,6 +1637,14 @@ fn emit_instruction(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst
     }
     if is_icmp(opcode) {
         emit_icmp(cg, func, inst, value_idx, opcode)
+        return
+    }
+    if is_fcmp(opcode) {
+        emit_fcmp(cg, mod, func, inst, value_idx, opcode)
+        return
+    }
+    if is_conversion(opcode) {
+        emit_conversion(cg, mod, func, inst, value_idx, opcode)
         return
     }
     if opcode == ir.alloca_opcode() {
@@ -1311,6 +1712,16 @@ fn push_block_offset(cg: &mut CodeGen, value: u32) {
     mut offsets = block_offsets_of(&cg.*)
     { let _ = list.append(&mut offsets, value) }
     set_block_offsets(cg, offsets)
+}
+
+fn push_stub_offset(cg: &mut CodeGen, value: u32) {
+    mut offsets = stub_offsets_of(&cg.*)
+    { let _ = list.append(&mut offsets, value) }
+    set_stub_offsets(cg, offsets)
+}
+
+fn operand_abs(func: ir.Function, index: u32) -> u32 {
+    return list.read_at[u32](func.ops_data, index as usize)
 }
 
 // Copy every phi incoming value for `from_block` into the phi's frame slot.
@@ -1399,6 +1810,10 @@ fn emit_control_flow(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, 
         emit_cond_br(cg, func, inst, current_block)
         return
     }
+    if opcode == ir.table_switch_opcode() {
+        emit_table_switch_dispatch(cg, func, inst, current_block)
+        return
+    }
     if opcode == ir.ret_opcode() {
         let val_off = value_off(&cg.*, operand(func, inst, 0))
         load_rax(cg, val_off)
@@ -1416,6 +1831,139 @@ fn emit_control_flow(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, 
         return
     }
     fail(cg, status_unsupported_opcode_value)
+}
+
+// Bounds-check the scrutinee, load the table address, and jump through it.
+// The table bytes and the per-case stubs are emitted by the functions below.
+fn emit_table_switch_dispatch(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, current_block: u32) {
+    let ops_len = inst.ops_len
+    if ops_len < 4 {
+        fail(cg, status_invalid_table_switch_value)
+        return
+    }
+    let case_count = operand(func, inst, 3)
+    if case_count == 0 || ops_len - 4 != case_count {
+        fail(cg, status_invalid_table_switch_value)
+        return
+    }
+    let scrutinee_off = value_off(&cg.*, operand(func, inst, 0))
+    load_rax(cg, scrutinee_off)
+    // mov rcx, rax
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x89)
+    emit_byte(cg, 0xc1)
+    let first_bits = (operand(func, inst, 2) as u64) * half + (operand(func, inst, 1) as u64)
+    if first_bits != 0 {
+        // mov rdx, first_value; sub rcx, rdx
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0xba)
+        emit_i64(cg, first_bits as i64)
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x29)
+        emit_byte(cg, 0xd1)
+    }
+    // cmp rcx, case_count - 1 (unsigned: handles underflow and overflow)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x81)
+    emit_byte(cg, 0xf9)
+    emit_i32(cg, (case_count - 1) as i32)
+    // ja local_trap
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0x87)
+    let trap_branch_site = cg.text_len as u32
+    emit_i32(cg, 0)
+    // lea rdx, [rip + table]
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x8d)
+    emit_byte(cg, 0x15)
+    let lea_disp_site = cg.text_len as u32
+    emit_i32(cg, 0)
+    let stub_start = stub_offsets_of(&cg.*).len as u32
+    mut tables = table_switches_of(&cg.*)
+    { let _ = list.append(&mut tables, TableSwitch{ .ops_start = inst.ops_start, .ops_len = ops_len, .current_block = current_block, .lea_disp_site = lea_disp_site, .stub_start = stub_start, .stub_count = 0 }) }
+    set_table_switches(cg, tables)
+    // movsxd rcx, dword [rdx + rcx * 4]
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x63)
+    emit_byte(cg, 0x0c)
+    emit_byte(cg, 0x8a)
+    // add rdx, rcx; jmp rdx
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x03)
+    emit_byte(cg, 0xd1)
+    emit_byte(cg, 0xff)
+    emit_byte(cg, 0xe2)
+    let trap_offset = cg.text_len as u32
+    emit_byte(cg, 0xcc)
+    let trap_disp: i32 = (trap_offset as i64 - (trap_branch_site as i64 + 4)) as i32
+    patch_u32(cg, trap_branch_site as usize, trap_disp as u32)
+}
+
+// One stub per case: resolve phis for the edge, then jump to the target.
+fn emit_table_switch_stubs(cg: &mut CodeGen, func: ir.Function) {
+    let table_total = table_switches_of(&cg.*).len
+    mut t: usize = 0
+    while t < table_total {
+        let tables = table_switches_of(&cg.*)
+        let table = list.read_at[TableSwitch](tables.data, t)
+        let case_count = table.ops_len - 4
+        let stub_start = stub_offsets_of(&cg.*).len as u32
+        mut k: u32 = 0
+        while k < case_count {
+            let target = operand_abs(func, table.ops_start + 4 + k)
+            push_stub_offset(cg, cg.text_len as u32)
+            emit_phi_resolution(cg, func, table.current_block, target)
+            emit_byte(cg, 0xe9)
+            let site = cg.text_len as u32
+            emit_i32(cg, 0)
+            push_branch_patch(cg, site, target)
+            k += 1
+        }
+        let updated = TableSwitch{
+            .ops_start = table.ops_start,
+            .ops_len = table.ops_len,
+            .current_block = table.current_block,
+            .lea_disp_site = table.lea_disp_site,
+            .stub_start = stub_start,
+            .stub_count = case_count,
+        }
+        list.write_at[TableSwitch](tables.data, t, updated)
+        t += 1
+    }
+}
+
+// Emit the jump table after the function body: patch the lea displacement and
+// write one signed rel32 per stub. The table gets its own symbol so it stays
+// outside the function's size.
+fn emit_table_switch_data(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function) {
+    let table_total = table_switches_of(&cg.*).len
+    let fname = ir.string_bytes(mod, func.name_start, func.name_len)
+    mut t: usize = 0
+    while t < table_total {
+        let tables = table_switches_of(&cg.*)
+        let table = list.read_at[TableSwitch](tables.data, t)
+        let table_offset = cg.text_len as u32
+        let table_name = "__wfr_switch_" + fname + "_" + itoa(t as i64)
+        let name_start = intern_name(cg, table_name)
+        push_symbol(cg, name_start, table_name.len as u32, section_text, table_offset as u64, ((table.ops_len - 4) as u64) * (4 as u64), 0)
+        let table_disp: i64 = (table_offset as i64) - (table.lea_disp_site as i64 + 4)
+        if table_disp < -2147483648 || table_disp > 2147483647 {
+            fail(cg, status_table_switch_out_of_range_value)
+        }
+        patch_u32(cg, table.lea_disp_site as usize, (table_disp as i32) as u32)
+        let stubs = stub_offsets_of(&cg.*)
+        mut k: u32 = 0
+        while k < table.stub_count {
+            let stub_off = list.read_at[u32](stubs.data, (table.stub_start + k) as usize)
+            let target_disp: i64 = (stub_off as i64) - (table_offset as i64)
+            if target_disp < -2147483648 || target_disp > 2147483647 {
+                fail(cg, status_table_switch_out_of_range_value)
+            }
+            emit_i32(cg, target_disp as i32)
+            k += 1
+        }
+        t += 1
+    }
 }
 
 // Resolve every pending rel32 branch now that all block offsets are known.
@@ -1545,6 +2093,8 @@ fn emit_function(cg: &mut CodeGen, mod: &ir.IrModule, func_index: usize) {
     set_alloca_offsets(cg, list.new[i32]())
     set_block_offsets(cg, list.new[u32]())
     set_branch_patches(cg, list.new[BranchPatch]())
+    set_table_switches(cg, list.new[TableSwitch]())
+    set_stub_offsets(cg, list.new[u32]())
 
     let name = ir.string_bytes(mod, func.name_start, func.name_len)
     let func_start: u64 = cg.text_len as u64
@@ -1565,6 +2115,7 @@ fn emit_function(cg: &mut CodeGen, mod: &ir.IrModule, func_index: usize) {
     emit_register_params(cg, mod, func)
 
     emit_blocks(cg, mod, func)
+    emit_table_switch_stubs(cg, func)
     resolve_branches(cg)
 
     // Epilogue: leave; ret.
@@ -1573,6 +2124,9 @@ fn emit_function(cg: &mut CodeGen, mod: &ir.IrModule, func_index: usize) {
 
     let func_end: u64 = cg.text_len as u64
     set_symbol_size(cg, symbol_index, func_end - func_start)
+
+    // Table bytes stay outside the function symbol.
+    emit_table_switch_data(cg, mod, func)
 }
 
 fn append_data_bytes(cg: &mut CodeGen, bytes: []u8) {
