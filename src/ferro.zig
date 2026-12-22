@@ -897,7 +897,7 @@ test "linkOptionsFromDescription rejects a bad target" {
 
 test "readObject reads an ELF64 object Tungsten emitted (sections, symbols, relocations)" {
     const gpa = std.testing.allocator;
-    const obj_elf = @import("obj_elf.zig");
+    const obj_elf = @import("obj/obj_elf.zig");
 
     const text_bytes = [_]u8{ 0x48, 0x89, 0xf8, 0xc3 }; // mov rax, rdi; ret
     const data_bytes = [_]u8{ 'h', 'e', 'l', 'l', 'o', 0 };
@@ -968,7 +968,7 @@ test "readObject reads an ELF64 object Tungsten emitted (sections, symbols, relo
 
 test "readObject reads a PE/COFF object (sections, symbols, relocations)" {
     const gpa = std.testing.allocator;
-    const obj_pe = @import("obj_pe.zig");
+    const obj_pe = @import("obj/obj_pe.zig");
 
     const text_bytes = [_]u8{ 0x48, 0x89, 0xf8, 0xc3 }; // mov rax, rdi; ret
     const data_bytes = [_]u8{ 'h', 'e', 'l', 'l', 'o', 0 };
@@ -1069,7 +1069,7 @@ test "readObject reports ObjectReadFailed for a non-ELF/non-COFF file" {
 test "resolveSymbols resolves an undefined program symbol against the runtime" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_elf = @import("obj_elf.zig");
+    const obj_elf = @import("obj/obj_elf.zig");
 
     // Program object: _main defined in .text, puts undefined.
     const prog_text = [_]u8{ 0x48, 0x89, 0xf8, 0xc3 };
@@ -1132,7 +1132,7 @@ test "resolveSymbols resolves an undefined program symbol against the runtime" {
 test "resolveSymbols reports UndefinedSymbol when the runtime does not define it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_elf = @import("obj_elf.zig");
+    const obj_elf = @import("obj/obj_elf.zig");
 
     // Program object: _main defined, nosuch_symbol undefined.
     const prog_text = [_]u8{ 0x48, 0x89, 0xf8, 0xc3 };
@@ -1239,7 +1239,7 @@ test "resolveSymbols accepts a definition from a sibling program object" {
 test "applyRelocations merges sections and applies PC32 + ADDR64 relocations" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_elf = @import("obj_elf.zig");
+    const obj_elf = @import("obj/obj_elf.zig");
 
     // Program object: _main in .text calls `puts` (extern, PC32 reloc at offset 0)
     // and references string literal `__g0` (ADDR64 reloc at data offset 0).
@@ -1405,7 +1405,7 @@ test "writeExecutable reports UndefinedSymbol when entry symbol is absent" {
 test "linkObject writes an ELF executable whose entry _start calls _main" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_elf = @import("obj_elf.zig");
+    const obj_elf = @import("obj/obj_elf.zig");
 
     // Program object: _main (ret) in .text, puts undefined.
     var prog_text = [_]u8{0xc3};
@@ -1472,7 +1472,7 @@ test "linkObject writes an ELF executable whose entry _start calls _main" {
 test "linkObjects resolves a relocated call between ELF module objects" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_elf = @import("obj_elf.zig");
+    const obj_elf = @import("obj/obj_elf.zig");
 
     const main_text = [_]u8{ 0xe8, 0, 0, 0, 0 };
     const main_symbols = &.{
@@ -1547,7 +1547,7 @@ test "linkObjects resolves a relocated call between ELF module objects" {
 test "linkObjects resolves a relocated call between COFF module objects" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_pe = @import("obj_pe.zig");
+    const obj_pe = @import("obj/obj_pe.zig");
 
     const main_text = [_]u8{ 0xe8, 0, 0, 0, 0 };
     const main_symbols = &.{
@@ -1620,7 +1620,7 @@ test "linkObjects resolves a relocated call between COFF module objects" {
 test "linkObject writes a PE executable whose entry main calls _main" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_pe = @import("obj_pe.zig");
+    const obj_pe = @import("obj/obj_pe.zig");
 
     // Program object: _main (ret) in .text, puts undefined.
     var prog_text = [_]u8{0xc3};
@@ -1703,7 +1703,7 @@ test "linkObject writes a PE executable whose entry main calls _main" {
 test "linux link of an object referencing a Windows import fails with UndefinedSymbol" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
-    const obj_elf = @import("obj_elf.zig");
+    const obj_elf = @import("obj/obj_elf.zig");
 
     var prog_text = [_]u8{0xc3};
     const prog_symbols = &.{

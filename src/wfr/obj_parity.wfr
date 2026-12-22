@@ -1,0 +1,236 @@
+// Object-emission parity: every case in the x86 manifest runs its `.wfir`
+// input through the Wolframite x86 emitter and then the object writer for the
+// module's target. The object bytes must equal the seed writers' record
+// (tests/parity/object/expected/<case-id>.txt) byte for byte.
+//
+// The manifest is shared with x86_parity.wfr: object emission consumes exactly
+// the emitter's text/data bytes, symbols, and relocations.
+
+import ir
+import lib::fs
+import lib::list
+import lib::mem
+import lib::string_builder
+import obj_elf
+import obj_pe
+import reader
+import x86
+
+fn append_text(out: &mut list.List[u8], text: String) -> bool {
+    let result = { string_builder.append(out, text) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_byte(out: &mut list.List[u8], value: u8) -> bool {
+    let result = { string_builder.append_byte(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_hex(out: &mut list.List[u8], bytes: []u8) -> bool {
+    let digits = "0123456789abcdef"
+    let len = bytes.len as usize
+    mut i: usize = 0
+    while i < len {
+        let b = bytes[i]
+        let hi = digits[(b / 16) as usize]
+        if !append_byte(out, hi) { return false }
+        let lo = digits[(b % 16) as usize]
+        if !append_byte(out, lo) { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+// The x86 emitter's symbol table carries no binding (codegen only produces
+// globals); the object model does, so each row is rebuilt with one.
+fn object_symbols(cg: &x86.CodeGen) -> list.List[obj_elf.Symbol] {
+    mut symbols = list.new[obj_elf.Symbol]()
+    let total = { x86.symbol_count(cg) }
+    let binding = { obj_elf.global_binding() }
+    mut i: usize = 0
+    while i < total {
+        let source = { x86.symbol_at(cg, i) }
+        let row = obj_elf.Symbol{
+            .name_start = source.name_start,
+            .name_len = source.name_len,
+            .section_idx = source.section_idx,
+            .value = source.value,
+            .size = source.size,
+            .binding = binding,
+            .is_func = source.is_func,
+        }
+        let src = unsafe { ((&row) as usize) }
+        { let _ = list.append_raw(&mut symbols, src) }
+        i += 1 as usize
+    }
+    return symbols
+}
+
+fn object_relocs(cg: &x86.CodeGen) -> list.List[obj_elf.Reloc] {
+    mut relocs = list.new[obj_elf.Reloc]()
+    let total = { x86.reloc_count(cg) }
+    mut i: usize = 0
+    while i < total {
+        let source = { x86.reloc_at(cg, i) }
+        let row = obj_elf.Reloc{
+            .section_idx = source.section_idx,
+            .offset = source.offset,
+            .name_start = source.name_start,
+            .name_len = source.name_len,
+            .kind = source.kind,
+            .addend = source.addend,
+        }
+        let src = unsafe { ((&row) as usize) }
+        { let _ = list.append_raw(&mut relocs, src) }
+        i += 1 as usize
+    }
+    return relocs
+}
+
+fn append_object(out: &mut list.List[u8], object: &list.List[u8]) -> bool {
+    if !append_text(out, "status ok\nbytes ") { return false }
+    let bytes = mem.raw_slice[u8](object.data, object.len)
+    if !append_hex(out, bytes) { return false }
+    return append_text(out, "\n")
+}
+
+fn append_error(out: &mut list.List[u8], name: String) -> bool {
+    if !append_text(out, "status ") { return false }
+    if !append_text(out, name) { return false }
+    return append_text(out, "\n")
+}
+
+fn compare_record(out: &list.List[u8], expected: []u8, source_path: String) -> bool {
+    let written = { string_builder.bytes(out) }
+    if !string_eq(written, expected) {
+        print("object parity: record mismatch in " + source_path)
+        print("--- expected ---")
+        print(expected)
+        print("--- actual ---")
+        print(written)
+        return false
+    }
+    return true
+}
+
+fn format_record(out: &mut list.List[u8], cg: &x86.CodeGen, mod: &ir.IrModule) -> bool {
+    if !append_text(out, "wfr-object 1\n") { return false }
+    let status = { x86.status_of(cg) }
+    if status != x86.status_ok() {
+        let name = { x86.status_name(status) }
+        return append_error(out, name)
+    }
+
+    let windows_target = ir.windows_target()
+    let is_windows = mod.target == windows_target
+    if is_windows {
+        if !append_text(out, "format pe\n") { return false }
+    } else {
+        if !append_text(out, "format elf\n") { return false }
+    }
+
+    let symbols = { object_symbols(cg) }
+    let relocs = { object_relocs(cg) }
+    let text = { x86.text_of(cg) }
+    let data = { x86.data_of(cg) }
+    let names = { x86.names_of(cg) }
+    mut object = list.new[u8]()
+    if is_windows {
+        let result = { obj_pe.write_object(&mut object, &text, &data, &names, 0, &symbols, &relocs) }
+        match result {
+            Ok(_) => { return append_object(out, &object) },
+            Err(e) => {
+                let name = obj_pe.error_name(e)
+                return append_error(out, name)
+            },
+        }
+    } else {
+        let result = { obj_elf.write_object(&mut object, &text, &data, &names, 0, &symbols, &relocs) }
+        match result {
+            Ok(_) => { return append_object(out, &object) },
+            Err(e) => {
+                let name = obj_elf.error_name(e)
+                return append_error(out, name)
+            },
+        }
+    }
+    return true
+}
+
+fn check_case(source_path: String, expected_path: String) -> bool {
+    mut source: []u8 = mem.raw_slice[u8](0, 0)
+    let source_read = { fs.slurp_file(source_path, &mut source) }
+    if match source_read { Ok(_) => false, Err(_) => true } {
+        print("object parity: cannot read " + source_path)
+        return false
+    }
+    mut expected: []u8 = mem.raw_slice[u8](0, 0)
+    let expected_read = { fs.slurp_file(expected_path, &mut expected) }
+    if match expected_read { Ok(_) => false, Err(_) => true } {
+        print("object parity: cannot read " + expected_path)
+        return false
+    }
+
+    mut mod = ir.new(ir.linux_target())
+    mut diag = reader.Diagnostic{
+        .kind = 0,
+        .line = 0,
+        .column = 0,
+        .msg_data = 0,
+        .msg_len = 0,
+        .msg_capacity = 0,
+    }
+    let ok = { reader.parse_module(&mut mod, source, &mut diag) }
+    if !ok {
+        print("object parity: parse failed for " + source_path)
+        return false
+    }
+
+    mut cg = x86.init()
+    { x86.emit_module(&mut cg, &mod) }
+
+    mut out = string_builder.new()
+    let formatted = { format_record(&mut out, &cg, &mod) }
+    if !formatted { return false }
+    return compare_record(&out, expected, source_path)
+}
+
+fn check_manifest(manifest_path: String) -> bool {
+    mut manifest: []u8 = mem.raw_slice[u8](0, 0)
+    let manifest_read = { fs.slurp_file(manifest_path, &mut manifest) }
+    if match manifest_read { Ok(_) => false, Err(_) => true } {
+        print("object parity: cannot read " + manifest_path)
+        return false
+    }
+    let manifest_len = manifest.len as usize
+    mut cursor: usize = 0
+    mut count: usize = 0
+    while cursor < manifest_len {
+        let line_start = cursor
+        while cursor < manifest_len && manifest[cursor] != '\n' { cursor += 1 as usize }
+        mut line_end = cursor
+        if line_end > line_start && manifest[line_end - 1] == '\r' { line_end -= 1 }
+        if cursor < manifest_len { cursor += 1 as usize }
+        if line_end == line_start { continue }
+        // `case-id input-path`
+        mut space = line_start
+        while space < line_end && manifest[space] != ' ' { space += 1 as usize }
+        if space == line_end { return false }
+        let case_id = manifest[line_start..space]
+        let path_start = space + 1 as usize
+        let source_path = manifest[path_start..line_end]
+        let expected_path = "tests/parity/object/expected/" + case_id + ".txt"
+        if !check_case(source_path, expected_path) { return false }
+        count += 1 as usize
+    }
+    print("object parity: " + itoa(count as i64) + " object records match the seed writers")
+    return true
+}
+
+test "object bytes match the seed writers" {
+    let baseline = mem.allocation_count()
+    region work {
+        assert(check_manifest("libs/backend/src/wfr/x86_parity.manifest"))
+    }
+    assert(mem.allocation_count() == baseline)
+}

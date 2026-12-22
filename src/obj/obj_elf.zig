@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ferro = @import("ferro.zig");
+const ferro = @import("../ferro.zig");
 
 // ============================================================================
 // ELF64 constants

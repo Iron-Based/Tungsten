@@ -3,8 +3,8 @@ const std = @import("std");
 
 pub const ir = @import("ir/ir.zig");
 pub const codegen = @import("x86/codegen.zig");
-pub const obj_elf = @import("obj_elf.zig");
-pub const obj_pe = @import("obj_pe.zig");
+pub const obj_elf = @import("obj/obj_elf.zig");
+pub const obj_pe = @import("obj/obj_pe.zig");
 pub const api = @import("api.zig");
 pub const host = @import("host.zig");
 pub const sim = @import("sim/sim.zig");
@@ -24,8 +24,8 @@ pub const coverage = @import("coverage.zig");
 test {
     _ = @import("ir/ir.zig");
     _ = @import("x86/codegen.zig");
-    _ = @import("obj_elf.zig");
-    _ = @import("obj_pe.zig");
+    _ = @import("obj/obj_elf.zig");
+    _ = @import("obj/obj_pe.zig");
     _ = @import("api.zig");
     _ = @import("host.zig");
     _ = @import("sim/sim.zig");

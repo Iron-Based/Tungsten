@@ -33,8 +33,8 @@
 const std = @import("std");
 const ir = @import("ir/ir.zig");
 const codegen = @import("x86/codegen.zig");
-const obj_elf = @import("obj_elf.zig");
-const obj_pe = @import("obj_pe.zig");
+const obj_elf = @import("obj/obj_elf.zig");
+const obj_pe = @import("obj/obj_pe.zig");
 const ferro = @import("ferro.zig");
 const Allocator = std.mem.Allocator;
 

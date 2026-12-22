@@ -1033,7 +1033,7 @@ On Windows, kernel32 imports (`GetStdHandle`, `WriteFile`, `ReadFile`, `GetLastE
 - `libs/backend/docs/adr/adr_object_format.md` — ELF64 / PE/COFF object format, relocation types, section layout, symbol naming.
 - `libs/backend/docs/adr/adr_ferro_linker.md` — Ferro linker name, interface, and target-handling decision record.
 - `libs/backend/src/ferro.zig` — `linkObject`, `LinkOptions`, `Target`, `LinkError`, `LinkDescription`.
-- `libs/backend/src/obj_elf.zig`, `libs/backend/src/obj_pe.zig` — ELF64 and PE/COFF object writers used by `emitObject`.
+- `libs/backend/src/obj/obj_elf.zig`, `libs/backend/src/obj/obj_pe.zig` — ELF64 and PE/COFF object writers used by `emitObject`.
 
 ## Re-exported Types
 

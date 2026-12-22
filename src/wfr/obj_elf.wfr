@@ -1,0 +1,690 @@
+// ELF64 object writer: relocatable ET_REL objects from text/data bytes,
+// symbols and relocations. Every field is serialized little-endian by hand
+// (no host-layout reinterpretation); the section table is derived from the
+// input instead of stored.
+
+import lib::list
+import lib::mem
+
+// Relocation kinds, in the shared spelling order.
+let reloc_pc32: u8 = 0
+let reloc_addr64: u8 = 1
+let reloc_abs32: u8 = 2
+let reloc_secrel32: u8 = 3
+let reloc_tpoff32: u8 = 4
+
+// Symbol bindings.
+let binding_local: u8 = 0
+let binding_global: u8 = 1
+let binding_weak: u8 = 2
+
+fn local_binding() -> u8 { return binding_local }
+fn global_binding() -> u8 { return binding_global }
+fn weak_binding() -> u8 { return binding_weak }
+
+// ELF section types (SHT_*).
+let sht_null: u32 = 0
+let sht_progbits: u32 = 1
+let sht_symtab: u32 = 2
+let sht_strtab: u32 = 3
+let sht_rela: u32 = 4
+let sht_nobits: u32 = 8
+
+let shf_write: u64 = 1
+let shf_alloc: u64 = 2
+let shf_exec_instr: u64 = 4
+
+// Relocation types (R_X86_64_*).
+let r_x86_64_64: u32 = 1
+let r_x86_64_pc32: u32 = 2
+let r_x86_64_32: u32 = 10
+let r_x86_64_tpoff32: u32 = 23
+
+// NULL + .text .data .bss .symtab .strtab .rela.text .rela.data .shstrtab
+let section_total: usize = 9
+let shstrtab_index: u16 = 8
+let section_text: u32 = 1
+let section_data: u32 = 2
+let section_symtab: u32 = 4
+let section_strtab: u32 = 5
+
+let elf_header_size: u64 = 64
+let section_header_size: u64 = 64
+let symbol_entry_size: u64 = 24
+let rela_entry_size: u64 = 24
+
+enum ObjectError { UnsupportedRelocation }
+
+fn error_name(err: ObjectError) -> String {
+    return match err as u8 {
+        0 => "UnsupportedRelocation",
+        _ => "Unknown",
+    }
+}
+
+// One entry of the object symbol table. Names live in the module's name pool.
+struct Symbol {
+    name_start: u32,
+    name_len: u32,
+    section_idx: u32,
+    value: u64,
+    size: u64,
+    binding: u8,
+    is_func: u8,
+}
+
+// One relocation site. `kind` is the shared relocation-kind byte.
+struct Reloc {
+    section_idx: u32,
+    offset: u64,
+    name_start: u32,
+    name_len: u32,
+    kind: u8,
+    addend: i64,
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian primitives
+// ---------------------------------------------------------------------------
+
+fn put_u8(buf: &mut list.List[u8], value: u8) {
+    { let _ = list.append(buf, value) }
+}
+
+fn put_u16(buf: &mut list.List[u8], value: u16) {
+    { put_u8(buf, (value & 255) as u8) }
+    { put_u8(buf, ((value / 256) & 255) as u8) }
+}
+
+fn put_u32(buf: &mut list.List[u8], value: u32) {
+    { put_u8(buf, (value & 255) as u8) }
+    { put_u8(buf, ((value / 256) & 255) as u8) }
+    { put_u8(buf, ((value / 65536) & 255) as u8) }
+    { put_u8(buf, ((value / 16777216) & 255) as u8) }
+}
+
+fn put_u64(buf: &mut list.List[u8], value: u64) {
+    mut scale: u64 = 1
+    mut i: usize = 0
+    while i < 8 {
+        let byte = ((value / scale) & 255) as u8
+        { put_u8(buf, byte) }
+        if i < 7 { scale = scale * 256 }
+        i += 1 as usize
+    }
+}
+
+fn put_i64(buf: &mut list.List[u8], value: i64) {
+    { put_u64(buf, value as u64) }
+}
+
+fn append_bytes(buf: &mut list.List[u8], bytes: String) {
+    mut i: usize = 0
+    while i < bytes.len as usize {
+        { put_u8(buf, bytes[i]) }
+        i += 1 as usize
+    }
+}
+
+fn append_list(buf: &mut list.List[u8], src: &list.List[u8]) {
+    mut i: usize = 0
+    while i < src.len {
+        let value = list.read_at[u8](src.data, i)
+        { put_u8(buf, value) }
+        i += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+fn name_bytes(names: &list.List[u8], start: u32, len: u32) -> []u8 {
+    let from = start as usize
+    if from + len as usize > names.len { unreachable }
+    return mem.raw_slice[u8](names.data + from, len as usize)
+}
+
+fn append_name(buf: &mut list.List[u8], names: &list.List[u8], start: u32, len: u32) {
+    let bytes = name_bytes(names, start, len)
+    append_bytes(buf, bytes)
+}
+
+fn symbol_name_equals(names: &list.List[u8], sym: Symbol, start: u32, len: u32) -> bool {
+    if sym.name_len != len { return false }
+    let a = name_bytes(names, sym.name_start, sym.name_len)
+    let b = name_bytes(names, start, len)
+    return string_eq(a, b)
+}
+
+// Symbol-table index of `reloc`'s target: 1 + position, first match, 0 when
+// absent (the seed leaves the index at its initial value).
+fn find_symbol_index(names: &list.List[u8], symbols: &list.List[Symbol], reloc: Reloc) -> u32 {
+    mut index: u32 = 0
+    mut i: usize = 0
+    while i < symbols.len {
+        let sym = list.read_at[Symbol](symbols.data, i)
+        if symbol_name_equals(names, sym, reloc.name_start, reloc.name_len) {
+            index = (i as u32) + 1
+            break
+        }
+        i += 1 as usize
+    }
+    return index
+}
+
+// ---------------------------------------------------------------------------
+// Section table
+// ---------------------------------------------------------------------------
+
+fn section_name(index: usize) -> String {
+    if index == 1 { return ".text" }
+    if index == 2 { return ".data" }
+    if index == 3 { return ".bss" }
+    if index == 4 { return ".symtab" }
+    if index == 5 { return ".strtab" }
+    if index == 6 { return ".rela.text" }
+    if index == 7 { return ".rela.data" }
+    if index == 8 { return ".shstrtab" }
+    return ""
+}
+
+fn shstrtab_name_offset(index: usize) -> u32 {
+    mut off: u32 = 1 // the leading NUL
+    mut i: usize = 0
+    while i < index {
+        let name = section_name(i)
+        off += (name.len as u32) + 1
+        i += 1 as usize
+    }
+    return off
+}
+
+fn section_type(index: usize) -> u32 {
+    if index == 1 { return sht_progbits }
+    if index == 2 { return sht_progbits }
+    if index == 3 { return sht_nobits }
+    if index == 4 { return sht_symtab }
+    if index == 5 { return sht_strtab }
+    if index == 6 { return sht_rela }
+    if index == 7 { return sht_rela }
+    if index == 8 { return sht_strtab }
+    return sht_null
+}
+
+fn section_flags(index: usize) -> u64 {
+    if index == 1 { return shf_alloc | shf_exec_instr }
+    if index == 2 { return shf_alloc | shf_write }
+    if index == 3 { return shf_alloc | shf_write }
+    return 0
+}
+
+fn section_link(index: usize) -> u32 {
+    if index == 4 { return section_strtab }
+    if index == 6 { return section_symtab }
+    if index == 7 { return section_symtab }
+    return 0
+}
+
+fn section_info(index: usize) -> u32 {
+    if index == 4 { return 1 }
+    if index == 6 { return section_text }
+    if index == 7 { return section_data }
+    return 0
+}
+
+fn section_addralign(index: usize) -> u64 {
+    if index == 1 { return 16 }
+    if index == 2 { return 8 }
+    if index == 3 { return 8 }
+    if index == 4 { return 8 }
+    if index == 5 { return 1 }
+    if index == 6 { return 8 }
+    if index == 7 { return 8 }
+    if index == 8 { return 1 }
+    return 0
+}
+
+fn section_entsize(index: usize) -> u64 {
+    if index == 4 { return symbol_entry_size }
+    if index == 6 { return rela_entry_size }
+    if index == 7 { return rela_entry_size }
+    return 0
+}
+
+// File offset of a section: the header size plus every earlier section size
+// (.bss advances the cursor without writing bytes).
+fn section_offset(sizes: &list.List[u64], index: usize) -> u64 {
+    mut off: u64 = elf_header_size
+    mut i: usize = 0
+    while i < index {
+        off += list.read_at[u64](sizes.data, i)
+        i += 1 as usize
+    }
+    return off
+}
+
+fn sizes_total(sizes: &list.List[u64]) -> u64 {
+    mut total: u64 = 0
+    mut i: usize = 0
+    while i < sizes.len {
+        total += list.read_at[u64](sizes.data, i)
+        i += 1 as usize
+    }
+    return total
+}
+
+// ---------------------------------------------------------------------------
+// ELF header and section headers
+// ---------------------------------------------------------------------------
+
+fn write_ehdr(out: &mut list.List[u8], section_header_offset: u64) {
+    { put_u8(out, 127) }
+    { put_u8(out, 'E') }
+    { put_u8(out, 'L') }
+    { put_u8(out, 'F') }
+    { put_u8(out, 2) } // ELFCLASS64
+    { put_u8(out, 1) } // ELFDATA2LSB
+    { put_u8(out, 1) } // EV_CURRENT
+    { put_u8(out, 0) } // ELFOSABI_NONE
+    { put_u8(out, 0) } // ABI version
+    mut pad: usize = 0
+    while pad < 7 {
+        { put_u8(out, 0) }
+        pad += 1 as usize
+    }
+    { put_u16(out, 1) } // ET_REL
+    { put_u16(out, 62) } // EM_X86_64
+    { put_u32(out, 1) } // EV_CURRENT
+    { put_u64(out, 0) } // e_entry
+    { put_u64(out, 0) } // e_phoff
+    { put_u64(out, section_header_offset) }
+    { put_u32(out, 0) } // e_flags
+    { put_u16(out, elf_header_size as u16) }
+    { put_u16(out, 0) } // e_phentsize
+    { put_u16(out, 0) } // e_phnum
+    { put_u16(out, section_header_size as u16) }
+    { put_u16(out, section_total as u16) }
+    { put_u16(out, shstrtab_index) }
+}
+
+fn write_section_header(out: &mut list.List[u8], index: usize, sizes: &list.List[u64]) {
+    let name_off = shstrtab_name_offset(index)
+    { put_u32(out, name_off) }
+    let type_ = section_type(index)
+    { put_u32(out, type_) }
+    let flags = section_flags(index)
+    { put_u64(out, flags) }
+    { put_u64(out, 0) } // sh_addr
+    let offset = section_offset(sizes, index)
+    { put_u64(out, offset) }
+    let size = list.read_at[u64](sizes.data, index)
+    { put_u64(out, size) }
+    let link = section_link(index)
+    { put_u32(out, link) }
+    let info = section_info(index)
+    { put_u32(out, info) }
+    let addralign = section_addralign(index)
+    { put_u64(out, addralign) }
+    let entsize = section_entsize(index)
+    { put_u64(out, entsize) }
+}
+
+// ---------------------------------------------------------------------------
+// Symbols and relocations
+// ---------------------------------------------------------------------------
+
+fn binding_to_byte(binding: u8) -> u8 {
+    if binding == binding_local { return 0 }
+    return 1 // global and weak
+}
+
+fn symbol_type(sym: Symbol) -> u8 {
+    if sym.is_func != 0 { return 2 }
+    return 1
+}
+
+fn write_symtab(out: &mut list.List[u8], symbols: &list.List[Symbol]) {
+    // STN_UNDEF: all zeros.
+    { put_u32(out, 0) }
+    { put_u8(out, 0) }
+    { put_u8(out, 0) }
+    { put_u16(out, 0) }
+    { put_u64(out, 0) }
+    { put_u64(out, 0) }
+
+    // Names were written to .strtab in input order after the initial NUL.
+    mut str_off: u64 = 1
+    mut i: usize = 0
+    while i < symbols.len {
+        let sym = list.read_at[Symbol](symbols.data, i)
+        { put_u32(out, str_off as u32) }
+        let binding = binding_to_byte(sym.binding)
+        let type_ = symbol_type(sym)
+        { put_u8(out, binding * 16 + type_) }
+        { put_u8(out, 0) }
+        { put_u16(out, sym.section_idx as u16) }
+        { put_u64(out, sym.value) }
+        { put_u64(out, sym.size) }
+        str_off += (sym.name_len as u64) + 1
+        i += 1 as usize
+    }
+}
+
+fn reloc_type(kind: u8) -> u32 {
+    if kind == reloc_addr64 { return r_x86_64_64 }
+    if kind == reloc_abs32 { return r_x86_64_32 }
+    if kind == reloc_tpoff32 { return r_x86_64_tpoff32 }
+    return r_x86_64_pc32
+}
+
+fn reloc_supported(kind: u8) -> bool {
+    return kind != reloc_secrel32
+}
+
+fn write_rela(
+    out: &mut list.List[u8],
+    relocs: &list.List[Reloc],
+    names: &list.List[u8],
+    symbols: &list.List[Symbol],
+    target_section: u32,
+) {
+    mut i: usize = 0
+    while i < relocs.len {
+        let rel = list.read_at[Reloc](relocs.data, i)
+        if rel.section_idx == target_section {
+            { put_u64(out, rel.offset) }
+            let sym_index = find_symbol_index(names, symbols, rel)
+            let type_ = reloc_type(rel.kind)
+            { put_u64(out, (sym_index as u64) * 4294967296 + (type_ as u64)) }
+            { put_i64(out, rel.addend) }
+        }
+        i += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Object
+// ---------------------------------------------------------------------------
+
+// Write a complete ELF64 object into `out`; Ok is the object length.
+fn write_object(
+    out: &mut list.List[u8],
+    text: &list.List[u8],
+    data: &list.List[u8],
+    names: &list.List[u8],
+    bss_size: u64,
+    symbols: &list.List[Symbol],
+    relocs: &list.List[Reloc],
+) -> Result[usize, ObjectError] {
+    // Reject unencodable relocations before writing anything.
+    mut ri: usize = 0
+    while ri < relocs.len {
+        let rel = list.read_at[Reloc](relocs.data, ri)
+        if !reloc_supported(rel.kind) { return Err(UnsupportedRelocation) }
+        ri += 1 as usize
+    }
+
+    { list.clear(out) }
+
+    mut text_relocs: usize = 0
+    mut data_relocs: usize = 0
+    ri = 0
+    while ri < relocs.len {
+        let rel = list.read_at[Reloc](relocs.data, ri)
+        if rel.section_idx == section_text { text_relocs += 1 }
+        if rel.section_idx == section_data { data_relocs += 1 }
+        ri += 1 as usize
+    }
+
+    mut strtab = list.new[u8]()
+    { put_u8(&mut strtab, 0) }
+    mut si: usize = 0
+    while si < symbols.len {
+        let sym = list.read_at[Symbol](symbols.data, si)
+        { append_name(&mut strtab, names, sym.name_start, sym.name_len) }
+        { put_u8(&mut strtab, 0) }
+        si += 1 as usize
+    }
+
+    mut shstrtab = list.new[u8]()
+    { put_u8(&mut shstrtab, 0) }
+    mut index: usize = 0
+    while index < section_total {
+        let name = section_name(index)
+        { append_bytes(&mut shstrtab, name) }
+        { put_u8(&mut shstrtab, 0) }
+        index += 1 as usize
+    }
+
+    let symtab_size: u64 = symbol_entry_size * (1 + (symbols.len as u64))
+    let rela_text_size: u64 = rela_entry_size * (text_relocs as u64)
+    let rela_data_size: u64 = rela_entry_size * (data_relocs as u64)
+
+    mut sizes = list.new[u64]()
+    { let _ = list.append(&mut sizes, 0 as u64) }
+    { let _ = list.append(&mut sizes, text.len as u64) }
+    { let _ = list.append(&mut sizes, data.len as u64) }
+    { let _ = list.append(&mut sizes, bss_size) }
+    { let _ = list.append(&mut sizes, symtab_size) }
+    { let _ = list.append(&mut sizes, strtab.len as u64) }
+    { let _ = list.append(&mut sizes, rela_text_size) }
+    { let _ = list.append(&mut sizes, rela_data_size) }
+    { let _ = list.append(&mut sizes, shstrtab.len as u64) }
+
+    let content_len = sizes_total(&sizes)
+    { write_ehdr(out, elf_header_size + content_len) }
+
+    { append_list(out, text) }
+    { append_list(out, data) }
+    { write_symtab(out, symbols) }
+    { append_list(out, &strtab) }
+    { write_rela(out, relocs, names, symbols, section_text) }
+    { write_rela(out, relocs, names, symbols, section_data) }
+    { append_list(out, &shstrtab) }
+
+    index = 0
+    while index < section_total {
+        { write_section_header(out, index, &sizes) }
+        index += 1 as usize
+    }
+    return Ok(out.len)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn read_u16(bytes: []u8, off: usize) -> u16 {
+    return (bytes[off] as u16) | ((bytes[off + 1] as u16) * 256)
+}
+
+fn read_u32(bytes: []u8, off: usize) -> u32 {
+    let b0 = bytes[off] as u32
+    let b1 = bytes[off + 1] as u32
+    let b2 = bytes[off + 2] as u32
+    let b3 = bytes[off + 3] as u32
+    return b0 | (b1 * 256) | (b2 * 65536) | (b3 * 16777216)
+}
+
+fn read_u64(bytes: []u8, off: usize) -> u64 {
+    mut v: u64 = 0
+    mut scale: u64 = 1
+    mut i: usize = 0
+    while i < 8 {
+        v += (bytes[off + i] as u64) * scale
+        scale = scale * 256
+        i += 1 as usize
+    }
+    return v
+}
+
+fn read_i64(bytes: []u8, off: usize) -> i64 {
+    return read_u64(bytes, off) as i64
+}
+
+fn object_bytes(out: &list.List[u8]) -> []u8 {
+    return mem.raw_slice[u8](out.data, out.len)
+}
+
+test "empty object: header and nine section headers" {
+    region work {
+        let empty_text = list.new[u8]()
+        let empty_data = list.new[u8]()
+        let empty_names = list.new[u8]()
+        let empty_symbols = list.new[Symbol]()
+        let empty_relocs = list.new[Reloc]()
+        mut out = list.new[u8]()
+        let result = { write_object(&mut out, &empty_text, &empty_data, &empty_names, 0, &empty_symbols, &empty_relocs) }
+        assert(match result { Ok(n) => n == out.len, Err(_) => false })
+        let bytes = object_bytes(&out)
+        assert(bytes[0] == 127)
+        assert(bytes[1] == 'E')
+        assert(bytes[2] == 'L')
+        assert(bytes[3] == 'F')
+        assert(bytes[4] == 2)
+        assert(bytes[5] == 1)
+        assert(bytes[6] == 1)
+        assert(read_u16(bytes, 16) == 1)
+        assert(read_u16(bytes, 18) == 62)
+        assert(read_u32(bytes, 20) == 1)
+        assert(read_u64(bytes, 24) == 0)
+        assert(read_u64(bytes, 32) == 0)
+        let shoff = read_u64(bytes, 40)
+        assert(read_u16(bytes, 52) == 64)
+        assert(read_u16(bytes, 54) == 0)
+        assert(read_u16(bytes, 56) == 0)
+        assert(read_u16(bytes, 58) == 64)
+        assert(read_u16(bytes, 60) == 9)
+        assert(read_u16(bytes, 62) == 8)
+        assert(shoff >= 64)
+        assert(shoff < bytes.len as u64)
+    }
+}
+
+test "round trip: sections, symbols and relocations parse back" {
+    region work {
+        mut text = list.new[u8]()
+        { put_u8(&mut text, 72) } // mov rax, rdi
+        { put_u8(&mut text, 137) }
+        { put_u8(&mut text, 248) }
+        { put_u8(&mut text, 195) } // ret
+        mut data = list.new[u8]()
+        { append_bytes(&mut data, "hello") }
+        { put_u8(&mut data, 0) }
+
+        mut names = list.new[u8]()
+        { append_bytes(&mut names, "_main") }
+        let main_name_start: u32 = 0
+        let main_name_len: u32 = 5
+        { append_bytes(&mut names, "__g0") }
+        let g0_name_start: u32 = 5
+        let g0_name_len: u32 = 4
+        { append_bytes(&mut names, "puts") }
+        let puts_name_start: u32 = 9
+        let puts_name_len: u32 = 4
+
+        mut symbols = list.new[Symbol]()
+        { let _ = list.append(&mut symbols, Symbol{ .name_start = main_name_start, .name_len = main_name_len, .section_idx = 1, .value = 0, .size = 4, .binding = binding_global, .is_func = 1 }) }
+        { let _ = list.append(&mut symbols, Symbol{ .name_start = g0_name_start, .name_len = g0_name_len, .section_idx = 2, .value = 0, .size = 6, .binding = binding_global, .is_func = 0 }) }
+        { let _ = list.append(&mut symbols, Symbol{ .name_start = puts_name_start, .name_len = puts_name_len, .section_idx = 0, .value = 0, .size = 0, .binding = binding_global, .is_func = 0 }) }
+
+        mut relocs = list.new[Reloc]()
+        { let _ = list.append(&mut relocs, Reloc{ .section_idx = 1, .offset = 0, .name_start = puts_name_start, .name_len = puts_name_len, .kind = reloc_pc32, .addend = -4 }) }
+        { let _ = list.append(&mut relocs, Reloc{ .section_idx = 2, .offset = 0, .name_start = g0_name_start, .name_len = g0_name_len, .kind = reloc_addr64, .addend = 0 }) }
+
+        mut out = list.new[u8]()
+        let result = { write_object(&mut out, &text, &data, &names, 0, &symbols, &relocs) }
+        assert(match result { Ok(_) => true, Err(_) => false })
+        let bytes = object_bytes(&out)
+
+        assert(read_u16(bytes, 16) == 1) // ET_REL
+        assert(read_u16(bytes, 18) == 62) // EM_X86_64
+        let shoff = read_u64(bytes, 40)
+        assert(read_u16(bytes, 60) == 9)
+        assert(read_u16(bytes, 62) == 8)
+        let shbase = shoff as usize
+
+        // .text header: content starts right after the ELF header.
+        let sh_text = shbase + 64 as usize
+        assert(read_u32(bytes, sh_text + 4 as usize) == 1) // SHT_PROGBITS
+        assert(read_u64(bytes, sh_text + 8 as usize) == 6) // ALLOC | EXECINSTR
+        assert(read_u64(bytes, sh_text + 24 as usize) == 64)
+        assert(read_u64(bytes, sh_text + 32 as usize) == 4)
+
+        // .data header follows .text.
+        let sh_data = shbase + 128 as usize
+        assert(read_u32(bytes, sh_data + 4 as usize) == 1)
+        assert(read_u64(bytes, sh_data + 8 as usize) == 3) // ALLOC | WRITE
+        assert(read_u64(bytes, sh_data + 24 as usize) == 68)
+        assert(read_u64(bytes, sh_data + 32 as usize) == 6)
+
+        // .bss is NOBITS with no file content.
+        let sh_bss = shbase + 192 as usize
+        assert(read_u32(bytes, sh_bss + 4 as usize) == 8)
+        assert(read_u64(bytes, sh_bss + 32 as usize) == 0)
+
+        // .symtab links .strtab and owns one local (the null symbol).
+        let sh_symtab = shbase + 256 as usize
+        assert(read_u32(bytes, sh_symtab + 4 as usize) == 2)
+        assert(read_u32(bytes, sh_symtab + 40 as usize) == 5)
+        assert(read_u32(bytes, sh_symtab + 44 as usize) == 1)
+        assert(read_u64(bytes, sh_symtab + 56 as usize) == 24)
+
+        // Symbols: _main in .text, __g0 in .data, puts undefined.
+        let symtab_offset = read_u64(bytes, sh_symtab + 24 as usize) as usize
+        let sym_main = symtab_offset + 24 as usize
+        assert(read_u16(bytes, sym_main + 6 as usize) == 1)
+        assert(read_u64(bytes, sym_main + 8 as usize) == 0)
+        let sym_g0 = symtab_offset + 48 as usize
+        assert(read_u16(bytes, sym_g0 + 6 as usize) == 2)
+        let sym_puts = symtab_offset + 72 as usize
+        assert(read_u16(bytes, sym_puts + 6 as usize) == 0)
+
+        // .rela.text: one PC32 relocation against puts (symbol index 3).
+        let sh_rela_text = shbase + 384 as usize
+        assert(read_u32(bytes, sh_rela_text + 4 as usize) == 4)
+        assert(read_u32(bytes, sh_rela_text + 40 as usize) == 4)
+        assert(read_u32(bytes, sh_rela_text + 44 as usize) == 1)
+        let rela_offset = read_u64(bytes, sh_rela_text + 24 as usize) as usize
+        assert(read_u64(bytes, rela_offset) == 0)
+        let r_info = read_u64(bytes, rela_offset + 8 as usize)
+        assert(r_info / 4294967296 == 3)
+        assert((r_info & 4294967295) == 2)
+        assert(read_i64(bytes, rela_offset + 16 as usize) == -4)
+    }
+}
+
+test "unsupported relocation kind is rejected" {
+    region work {
+        let empty_text = list.new[u8]()
+        let empty_data = list.new[u8]()
+        let empty_names = list.new[u8]()
+        let empty_symbols = list.new[Symbol]()
+        mut relocs = list.new[Reloc]()
+        { let _ = list.append(&mut relocs, Reloc{ .section_idx = 1, .offset = 0, .name_start = 0, .name_len = 0, .kind = reloc_secrel32, .addend = 0 }) }
+        mut out = list.new[u8]()
+        let result = { write_object(&mut out, &empty_text, &empty_data, &empty_names, 0, &empty_symbols, &relocs) }
+        assert(match result { Ok(_) => false, Err(UnsupportedRelocation) => true })
+    }
+}
+
+test "deterministic: two writes are byte-identical" {
+    region work {
+        mut text = list.new[u8]()
+        { put_u8(&mut text, 144) } // nop
+        let empty_data = list.new[u8]()
+        let empty_names = list.new[u8]()
+        let empty_symbols = list.new[Symbol]()
+        let empty_relocs = list.new[Reloc]()
+        mut first = list.new[u8]()
+        let r1 = { write_object(&mut first, &text, &empty_data, &empty_names, 8, &empty_symbols, &empty_relocs) }
+        assert(match r1 { Ok(_) => true, Err(_) => false })
+        mut second = list.new[u8]()
+        let r2 = { write_object(&mut second, &text, &empty_data, &empty_names, 8, &empty_symbols, &empty_relocs) }
+        assert(match r2 { Ok(_) => true, Err(_) => false })
+        let first_bytes = object_bytes(&first)
+        let second_bytes = object_bytes(&second)
+        assert(string_eq(first_bytes, second_bytes))
+    }
+}
