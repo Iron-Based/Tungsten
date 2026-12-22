@@ -1,0 +1,230 @@
+// Backend IR-core parity: every seed-produced canonical `module.wfir`
+// snapshot parses, verifies, and re-prints byte-identically (the harness's
+// print∘parse invariant, the backend's core round-trip), and every malformed
+// corpus input is accepted/rejected with the seed reader's kind, line, and
+// column (message text is free, so the record carries position only).
+
+import ir
+import lib::fs
+import lib::list
+import lib::mem
+import lib::string_builder
+import reader
+
+fn take_uint(text: []u8, pos: &mut usize, out: &mut u64) -> bool {
+    out.* = 0
+    let p = pos.*
+    if p >= text.len as usize { return false }
+    if text[p] < '0' || text[p] > '9' { return false }
+    mut value: u64 = 0
+    let total = text.len as usize
+    mut q = p
+    while q < total && text[q] >= '0' && text[q] <= '9' {
+        value = value * 10 + (text[q] - '0') as u64
+        q += 1 as usize
+    }
+    pos.* = q
+    out.* = value
+    return true
+}
+
+// One corpus case: parse, then format the record the seed producer writes.
+fn check_case(source_path: String, expected_path: String) -> bool {
+    mut source: []u8 = mem.raw_slice[u8](0, 0)
+    let source_read = { fs.slurp_file(source_path, &mut source) }
+    if match source_read { Ok(_) => false, Err(_) => true } {
+        print("reader parity: cannot read " + source_path)
+        return false
+    }
+    mut expected: []u8 = mem.raw_slice[u8](0, 0)
+    let expected_read = { fs.slurp_file(expected_path, &mut expected) }
+    if match expected_read { Ok(_) => false, Err(_) => true } {
+        print("reader parity: cannot read " + expected_path)
+        return false
+    }
+
+    mut mod = ir.new(ir.linux_target())
+    mut diag = reader.Diagnostic{
+        .kind = 0,
+        .line = 0,
+        .column = 0,
+        .msg_data = 0,
+        .msg_len = 0,
+        .msg_capacity = 0,
+    }
+    let ok = { reader.parse_module(&mut mod, source, &mut diag) }
+
+    mut out = string_builder.new()
+    let head = { string_builder.append(&mut out, "wfr-reader 1\n") }
+    match head { Ok(_) => {}, Err(_) => { return false } }
+    if ok {
+        let line = { string_builder.append(&mut out, "accept\n") }
+        match line { Ok(_) => {}, Err(_) => { return false } }
+    } else {
+        let kind: String = if reader.diagnostic_kind(&diag) == reader.syntax_kind() {
+            "reject syntax "
+        } else {
+            "reject verification "
+        }
+        let k = { string_builder.append(&mut out, kind) }
+        match k { Ok(_) => {}, Err(_) => { return false } }
+        let l = { string_builder.append_u64(&mut out, reader.diagnostic_line(&diag) as u64) }
+        match l { Ok(_) => {}, Err(_) => { return false } }
+        let sp = { string_builder.append(&mut out, " ") }
+        match sp { Ok(_) => {}, Err(_) => { return false } }
+        let c = { string_builder.append_u64(&mut out, reader.diagnostic_column(&diag) as u64) }
+        match c { Ok(_) => {}, Err(_) => { return false } }
+        let nl = { string_builder.append(&mut out, "\n") }
+        match nl { Ok(_) => {}, Err(_) => { return false } }
+    }
+    let written = { string_builder.bytes(&out) }
+    if !string_eq(written, expected) {
+        print("reader parity: record mismatch in " + source_path)
+        print("--- expected ---")
+        print(expected)
+        print("--- actual ---")
+        print(written)
+        return false
+    }
+    return true
+}
+
+// The malformed/negative corpus: one .wfir per manifest line, each with a
+// seed-generated record under expected/.
+fn check_manifest(manifest_path: String) -> bool {
+    mut manifest: []u8 = mem.raw_slice[u8](0, 0)
+    let manifest_read = { fs.slurp_file(manifest_path, &mut manifest) }
+    if match manifest_read { Ok(_) => false, Err(_) => true } {
+        print("reader parity: cannot read " + manifest_path)
+        return false
+    }
+    let manifest_len = manifest.len as usize
+    mut cursor: usize = 0
+    mut count: usize = 0
+    while cursor < manifest_len {
+        let line_start = cursor
+        while cursor < manifest_len && manifest[cursor] != '\n' { cursor += 1 as usize }
+        mut line_end = cursor
+        if line_end > line_start && manifest[line_end - 1 as usize] == '\r' { line_end -= 1 as usize }
+        if cursor < manifest_len { cursor += 1 as usize }
+        if line_end == line_start { continue }
+        let path = manifest[line_start..line_end]
+        // tests/parity/wfir/<name>.wfir -> tests/parity/wfir/expected/<name>.txt
+        let slash = { last_slash(path) }
+        if slash == 4294967295 { return false }
+        let dir = path[0..slash as usize]
+        let name_start = slash as usize + 1 as usize
+        let stem_end = path.len as usize - 5 as usize
+        let expected = dir + "/expected/" + path[name_start..stem_end] + ".txt"
+        if !check_case(path, expected) { return false }
+        count += 1 as usize
+    }
+    print("reader parity: " + itoa(count as i64) + " corpus records match the seed reader")
+    return true
+}
+
+fn last_slash(path: String) -> u32 {
+    let len = path.len as usize
+    mut i: usize = len
+    while i > 0 as usize {
+        if path[i - 1 as usize] == '/' { return (i - 1 as usize) as u32 }
+        i -= 1 as usize
+    }
+    return 4294967295
+}
+
+// One canonical snapshot: parse, verify, print; the bytes must equal the
+// snapshot exactly, and a second independent parse+print must reproduce them.
+fn check_snapshot(path: String) -> bool {
+    mut source: []u8 = mem.raw_slice[u8](0, 0)
+    let read = { fs.slurp_file(path, &mut source) }
+    if match read { Ok(_) => false, Err(_) => true } {
+        print("reader parity: cannot read " + path)
+        return false
+    }
+    mut mod = ir.new(ir.linux_target())
+    mut diag = reader.Diagnostic{
+        .kind = 0,
+        .line = 0,
+        .column = 0,
+        .msg_data = 0,
+        .msg_len = 0,
+        .msg_capacity = 0,
+    }
+    let ok = { reader.parse_module(&mut mod, source, &mut diag) }
+    if !ok {
+        print("reader parity: parse failed for " + path + " at " + itoa(diag.line as i64) + ":" + itoa(diag.column as i64) + ": " + string_bytes_of(&diag))
+        return false
+        return false
+    }
+    mut out = string_builder.new()
+    let written = { ir.write_module(&mod, &mut out) }
+    if !written {
+        print("reader parity: write failed for " + path)
+        return false
+    }
+    let bytes = { string_builder.bytes(&out) }
+    if !string_eq(bytes, source) {
+        print("reader parity: round-trip mismatch in " + path)
+        return false
+    }
+    // Second independent parse+print must reproduce the same bytes.
+    mut mod2 = ir.new(ir.linux_target())
+    mut diag2 = reader.Diagnostic{
+        .kind = 0,
+        .line = 0,
+        .column = 0,
+        .msg_data = 0,
+        .msg_len = 0,
+        .msg_capacity = 0,
+    }
+    let ok2 = { reader.parse_module(&mut mod2, source, &mut diag2) }
+    if !ok2 { return false }
+    mut out2 = string_builder.new()
+    let written2 = { ir.write_module(&mod2, &mut out2) }
+    if !written2 { return false }
+    let bytes2 = { string_builder.bytes(&out2) }
+    if !string_eq(bytes, bytes2) {
+        print("reader parity: nondeterministic round-trip in " + path)
+        return false
+    }
+    return true
+}
+
+fn string_bytes_of(d: &reader.Diagnostic) -> String {
+    return reader.diagnostic_message(d)
+}
+
+test "corpus .wfir snapshots round-trip through the backend reader" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut manifest: []u8 = mem.raw_slice[u8](0, 0)
+        let manifest_read = { fs.slurp_file("compiler/wfr/emit_ir_parity.manifest", &mut manifest) }
+        assert(match manifest_read { Ok(_) => true, Err(_) => false })
+        let manifest_len = manifest.len as usize
+        mut cursor: usize = 0
+        mut count: usize = 0
+        while cursor < manifest_len {
+            let line_start = cursor
+            while cursor < manifest_len && manifest[cursor] != '\n' { cursor += 1 as usize }
+            mut line_end = cursor
+            if line_end > line_start && manifest[line_end - 1 as usize] == '\r' { line_end -= 1 as usize }
+            if cursor < manifest_len { cursor += 1 as usize }
+            if line_end == line_start { continue }
+            let path = manifest[line_start..line_end]
+            assert(check_snapshot(path))
+            count += 1 as usize
+        }
+        assert(count == 160)
+        print("reader parity: 160 corpus modules round-trip byte-identically")
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "malformed corpus matches the seed reader" {
+    let baseline = mem.allocation_count()
+    region work {
+        assert(check_manifest("libs/backend/src/wfr/reader_parity.manifest"))
+    }
+    assert(mem.allocation_count() == baseline)
+}

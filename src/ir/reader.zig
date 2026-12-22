@@ -5,10 +5,10 @@
 //! so the returned context is ready for native object emission.
 
 const std = @import("std");
-const api = @import("api.zig");
+const api = @import("../api.zig");
 const ir = @import("ir.zig");
 const verify_ir = @import("verify_ir.zig");
-const ferro = @import("ferro.zig");
+const ferro = @import("../ferro.zig");
 
 const Allocator = std.mem.Allocator;
 

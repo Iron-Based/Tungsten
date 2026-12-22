@@ -1,7 +1,7 @@
 //! By convention, root.zig is the root source file when making a package.
 const std = @import("std");
 
-pub const ir = @import("ir.zig");
+pub const ir = @import("ir/ir.zig");
 pub const codegen = @import("codegen.zig");
 pub const obj_elf = @import("obj_elf.zig");
 pub const obj_pe = @import("obj_pe.zig");
@@ -10,8 +10,8 @@ pub const host = @import("host.zig");
 pub const sim = @import("sim.zig");
 pub const check_codegen = @import("check_codegen.zig");
 pub const disasm = @import("disasm.zig");
-pub const verify_ir = @import("verify_ir.zig");
-pub const reader = @import("reader.zig");
+pub const verify_ir = @import("ir/verify_ir.zig");
+pub const reader = @import("ir/reader.zig");
 pub const ferro = @import("ferro.zig");
 pub const ferro_types = @import("ferro_types.zig");
 pub const ferro_reader = @import("ferro_reader.zig");
@@ -22,15 +22,15 @@ pub const ferro_pe = @import("ferro_pe.zig");
 pub const coverage = @import("coverage.zig");
 
 test {
-    _ = @import("ir.zig");
+    _ = @import("ir/ir.zig");
     _ = @import("codegen.zig");
     _ = @import("obj_elf.zig");
     _ = @import("obj_pe.zig");
     _ = @import("api.zig");
     _ = @import("host.zig");
     _ = @import("sim.zig");
-    _ = @import("verify_ir.zig");
-    _ = @import("reader.zig");
+    _ = @import("ir/verify_ir.zig");
+    _ = @import("ir/reader.zig");
     _ = @import("closure_tests.zig");
     _ = @import("check_codegen.zig");
     _ = @import("disasm.zig");

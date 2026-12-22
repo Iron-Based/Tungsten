@@ -7,9 +7,9 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const api = @import("api.zig");
-const ir = @import("ir.zig");
-const reader = @import("reader.zig");
-const verify_ir = @import("verify_ir.zig");
+const ir = @import("ir/ir.zig");
+const reader = @import("ir/reader.zig");
+const verify_ir = @import("ir/verify_ir.zig");
 const ferro = @import("ferro.zig");
 
 const Allocator = std.mem.Allocator;

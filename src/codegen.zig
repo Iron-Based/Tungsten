@@ -1,5 +1,5 @@
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("ir/ir.zig");
 const obj_elf = @import("obj_elf.zig");
 const obj_pe = @import("obj_pe.zig");
 const ferro = @import("ferro.zig");

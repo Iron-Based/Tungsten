@@ -1,5 +1,5 @@
 const std = @import("std");
-const ir = @import("ir.zig");
+const ir = @import("ir/ir.zig");
 const Allocator = std.mem.Allocator;
 
 /// A register/slot machine that executes Tungsten IR directly, mirroring

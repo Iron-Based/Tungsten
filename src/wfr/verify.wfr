@@ -1,0 +1,641 @@
+// Slot/phi liveness checker for Tungsten IR (the seed's verify_ir.zig).
+//
+// Statically verifies, per function:
+//   - Every value slot read (as an operand) is defined before use. Parameters
+//     are defined in block 0; instruction results are defined by their own
+//     instruction.
+//   - No slot is defined in multiple blocks without a phi merging them.
+//   - Every phi incoming block is a predecessor of the phi's block.
+// plus the per-opcode conversion and table_switch type rules.
+//
+// Reports collect into caller-owned lists (one record list plus one shared
+// message byte pool); the reader surfaces the first report as its diagnostic.
+
+import ir
+import lib::list
+import lib::mem
+
+struct Report {
+    func_start: u32,
+    func_len: u32,
+    // Instruction index of the violation (or no_index when not applicable).
+    inst: u32,
+    // Operand offset within the instruction (or no_index).
+    operand: u32,
+    msg_start: u32,
+    msg_len: u32,
+}
+
+fn report_message(messages: &list.List[u8], report: Report) -> []u8 {
+    let from = report.msg_start as usize
+    return mem.raw_slice[u8](messages.data + from, report.msg_len as usize)
+}
+
+fn function_name(mod: &ir.IrModule, report: Report) -> []u8 {
+    return ir.string_bytes(mod, report.func_start, report.func_len)
+}
+
+// ---------------------------------------------------------------------------
+// Message assembly into a local buffer, copied into the shared pool on report
+// ---------------------------------------------------------------------------
+
+fn push_text(buf: &mut list.List[u8], text: String) -> bool {
+    mut i: usize = 0
+    while i < text.len as usize {
+        let r = { list.append(buf, text[i]) }
+        match r { Ok(_) => {}, Err(_) => { return false } }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn push_uint(buf: &mut list.List[u8], value: u64) -> bool {
+    let spelled = utoa(value)
+    return push_text(buf, spelled)
+}
+
+// Records one violation: the function name and the assembled body move into
+// the shared message pool.
+fn add_report(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    inst: u32,
+    operand: u32,
+    body: &list.List[u8],
+) -> bool {
+    let msg_start = messages.len
+    let name = { ir.string_bytes(mod, func.name_start, func.name_len) }
+    mut i: usize = 0
+    while i < name.len as usize {
+        let r = { list.append(messages, name[i]) }
+        match r { Ok(_) => {}, Err(_) => { return false } }
+        i += 1 as usize
+    }
+    mut j: usize = 0
+    while j < body.len {
+        let r = { list.append(messages, list.read_at[u8](body.data, j)) }
+        match r { Ok(_) => {}, Err(_) => { return false } }
+        j += 1 as usize
+    }
+    let report = Report{
+        .func_start = func.name_start,
+        .func_len = func.name_len,
+        .inst = inst,
+        .operand = operand,
+        .msg_start = msg_start as u32,
+        .msg_len = (messages.len - msg_start) as u32,
+    }
+    let stored = { list.append(reports, report) }
+    return match stored { Ok(_) => true, Err(_) => false }
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+// Runs the checks over every function. Returns false when any report was
+// recorded; the caller keeps the lists for its diagnostic.
+fn verify_all(mod: &ir.IrModule, reports: &mut list.List[Report], messages: &mut list.List[u8]) -> bool {
+    let funcs = { ir.funcs_of(&mod.*) }
+    mut clean = true
+    mut index: usize = 0
+    while index < funcs.len {
+        let func = list.read_at[ir.Function](funcs.data, index)
+        if !verify_function(mod, func, reports, messages) { clean = false }
+        index += 1 as usize
+    }
+    return clean
+}
+
+fn verify_function(
+    mod: &ir.IrModule,
+    func: ir.Function,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+) -> bool {
+    let param_count = func.param_count
+    let slot_count = param_count as usize + func.insts_len as usize
+
+    // Slot => first defining block, or no_index when undefined, or
+    // no_index - 1 when defined in more than one block (a phi must merge).
+    let defined_block = mem.alloc(slot_count * (@sizeOf(u32) as usize))
+    // Slot => the defining instruction's result type (no_index when unknown;
+    // parameters record no type in the IR).
+    let value_types = mem.alloc(slot_count * (@sizeOf(u32) as usize))
+    if slot_count != 0 && (defined_block == 0 || value_types == 0) {
+        mut body = list.new[u8]()
+        { let _ = push_text(&mut body, " verifier alloc failed for slot count ") }
+        { let _ = push_uint(&mut body, slot_count as u64) }
+        { let _ = add_report(mod, reports, messages, func, ir.no_index_value(), ir.no_index_value(), &body) }
+        return false
+    }
+    mut i: usize = 0
+    while i < slot_count {
+        list.write_at[u32](defined_block, i, ir.no_index_value())
+        list.write_at[u32](value_types, i, ir.no_index_value())
+        i += 1 as usize
+    }
+    mut p: u32 = 0
+    while p < param_count {
+        list.write_at[u32](defined_block, p as usize, 0)
+        p += 1 as u32
+    }
+
+    // Discover every definition before checking uses. Printed block order is
+    // not necessarily predecessor order, so a valid phi can reference a value
+    // whose defining block appears later in the module.
+    let blocks = list.List[ir.Block]{ .data = func.blocks_data, .len = func.blocks_len, .capacity = func.blocks_capacity }
+    mut definition_block: u32 = 0
+    while definition_block as usize < blocks.len {
+        let b = list.read_at[ir.Block](blocks.data, definition_block as usize)
+        let inst_end = b.first_inst + b.inst_count
+        mut inst_off = b.first_inst
+        while inst_off < inst_end {
+            let inst = list.read_at[ir.Instruction](func.insts_data, inst_off as usize)
+            if ir.produces_value(inst.opcode) {
+                let result_slot = param_count + inst_off
+                let prev = list.read_at[u32](defined_block, result_slot as usize)
+                if prev == ir.no_index_value() {
+                    list.write_at[u32](defined_block, result_slot as usize, definition_block)
+                } else if prev != definition_block {
+                    list.write_at[u32](defined_block, result_slot as usize, ir.no_index_value() - 1)
+                }
+                list.write_at[u32](value_types, result_slot as usize, inst.type_idx)
+            }
+            inst_off += 1 as u32
+        }
+        definition_block += 1 as u32
+    }
+
+    mut ok = true
+    let _ = ok
+    mut block: u32 = 0
+    while block as usize < blocks.len {
+        let b = list.read_at[ir.Block](blocks.data, block as usize)
+        let inst_end = b.first_inst + b.inst_count
+        mut inst_off = b.first_inst
+        while inst_off < inst_end {
+            let inst = list.read_at[ir.Instruction](func.insts_data, inst_off as usize)
+            let ops_base = func.ops_data + inst.ops_start as usize * (@sizeOf(u32) as usize)
+            let ops_len = inst.ops_len as usize
+
+            // Operand reads: the defining block must be this block or an
+            // earlier one (a conservative dominance rule), or a phi incoming
+            // pair must list the defining block.
+            mut o: u32 = 0
+            while o as usize < ops_len {
+                if ir.is_value_operand(inst.opcode, o) {
+                    let operand = list.read_at[u32](ops_base, o as usize)
+                    if operand as usize >= slot_count {
+                        mut body = list.new[u8]()
+                        { let _ = push_text(&mut body, "use of undefined slot %") }
+                        { let _ = push_uint(&mut body, operand as u64) }
+                        { let _ = push_text(&mut body, " at %") }
+                        { let _ = push_uint(&mut body, inst_off as u64) }
+                        { let _ = push_text(&mut body, ".") }
+                        { let _ = push_uint(&mut body, o as u64) }
+                        { let _ = add_report(mod, reports, messages, func, inst_off, o, &body) }
+                        ok = false
+                    } else {
+                        let operand_block = list.read_at[u32](defined_block, operand as usize)
+                        if operand_block == ir.no_index_value() {
+                            mut body = list.new[u8]()
+                            { let _ = push_text(&mut body, "use of undefined slot %") }
+                            { let _ = push_uint(&mut body, operand as u64) }
+                            { let _ = push_text(&mut body, " at %") }
+                            { let _ = push_uint(&mut body, inst_off as u64) }
+                            { let _ = push_text(&mut body, ".") }
+                            { let _ = push_uint(&mut body, o as u64) }
+                            { let _ = add_report(mod, reports, messages, func, inst_off, o, &body) }
+                            ok = false
+                        } else if operand_block > block {
+                            if !phi_consumes_definition(func, inst_off, operand, operand_block) {
+                                mut body = list.new[u8]()
+                                { let _ = push_text(&mut body, "slot %") }
+                                { let _ = push_uint(&mut body, operand as u64) }
+                                { let _ = push_text(&mut body, " defined in block %") }
+                                { let _ = push_uint(&mut body, operand_block as u64) }
+                                { let _ = push_text(&mut body, " used at %") }
+                                { let _ = push_uint(&mut body, inst_off as u64) }
+                                { let _ = push_text(&mut body, ".") }
+                                { let _ = push_uint(&mut body, o as u64) }
+                                { let _ = add_report(mod, reports, messages, func, inst_off, o, &body) }
+                                ok = false
+                            }
+                        }
+                    }
+                }
+                o += 1 as u32
+            }
+
+            if inst.opcode == ir.phi_opcode() {
+                let saved = check_phi_predecessors(mod, reports, messages, func, block, ops_base, ops_len)
+                if !saved { ok = false }
+            }
+
+            if inst.opcode == ir.table_switch_opcode() {
+                let saved = check_table_switch(mod, reports, messages, func, inst_off, ops_base, ops_len, value_types, slot_count)
+                if !saved { ok = false }
+            }
+
+            if ir.is_conversion(inst.opcode) {
+                if ops_len >= 1 {
+                    let saved = check_conversion_types(mod, reports, messages, func, inst_off, inst, ops_base, value_types, slot_count)
+                    if !saved { ok = false }
+                } else {
+                    mut body = list.new[u8]()
+                    { let _ = push_text(&mut body, " conversion instruction is missing its source operand") }
+                    { let _ = add_report(mod, reports, messages, func, inst_off, ir.no_index_value(), &body) }
+                    ok = false
+                }
+            }
+
+            if ir.is_terminator(inst.opcode) && inst_off + 1 != inst_end {
+                mut body = list.new[u8]()
+                { let _ = push_text(&mut body, " terminator is not the last instruction in its block") }
+                { let _ = add_report(mod, reports, messages, func, inst_off, ir.no_index_value(), &body) }
+                ok = false
+            }
+            inst_off += 1 as u32
+        }
+        block += 1 as u32
+    }
+    return ok
+}
+
+// True when `inst_off` is a phi whose incoming pairs list (slot,
+// defining_block).
+fn phi_consumes_definition(func: ir.Function, inst_off: u32, slot: u32, defining_block: u32) -> bool {
+    let inst = list.read_at[ir.Instruction](func.insts_data, inst_off as usize)
+    if inst.opcode != ir.phi_opcode() { return false }
+    let ops_base = func.ops_data + inst.ops_start as usize * (@sizeOf(u32) as usize)
+    let ops_len = inst.ops_len as u32
+    mut i: u32 = 0
+    while i + 1 < ops_len {
+        let inc_block = list.read_at[u32](ops_base, (i + 1) as usize)
+        let inc_value = list.read_at[u32](ops_base, i as usize)
+        if inc_block == defining_block && inc_value == slot { return true }
+        i += 2 as u32
+    }
+    return false
+}
+
+fn check_phi_predecessors(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    block: u32,
+    ops_base: usize,
+    ops_len: usize,
+) -> bool {
+    let ops_len_u32 = ops_len as u32
+    mut ok = true
+    mut pair: u32 = 0
+    while pair + 1 < ops_len_u32 {
+        let incoming = list.read_at[u32](ops_base, (pair + 1) as usize)
+        if !is_predecessor(func, incoming, block) {
+            mut body = list.new[u8]()
+            { let _ = push_text(&mut body, " phi incoming block is not a predecessor") }
+            { let _ = add_report(mod, reports, messages, func, ir.no_index_value(), pair + 1, &body) }
+            ok = false
+        }
+        pair += 2 as u32
+    }
+    return ok
+}
+
+// Whether the terminator of `from_block` can branch to `to_block`.
+fn is_predecessor(func: ir.Function, from_block: u32, to_block: u32) -> bool {
+    if from_block as usize >= func.blocks_len { return false }
+    let blocks = list.List[ir.Block]{ .data = func.blocks_data, .len = func.blocks_len, .capacity = func.blocks_capacity }
+    let b = list.read_at[ir.Block](blocks.data, from_block as usize)
+    if b.inst_count == 0 { return false }
+    let last = b.first_inst + b.inst_count - 1
+    let terminator = list.read_at[ir.Instruction](func.insts_data, last as usize)
+    let ops_base = func.ops_data + terminator.ops_start as usize * (@sizeOf(u32) as usize)
+    let ops_len = terminator.ops_len as usize
+    if terminator.opcode == ir.br_opcode() {
+        return ops_len == 1 && list.read_at[u32](ops_base, 0) == to_block
+    }
+    if terminator.opcode == ir.cond_br_opcode() {
+        if ops_len != 3 { return false }
+        let t1 = list.read_at[u32](ops_base, 1)
+        let t2 = list.read_at[u32](ops_base, 2)
+        return t1 == to_block || t2 == to_block
+    }
+    if terminator.opcode == ir.table_switch_opcode() {
+        if ops_len < 4 { return false }
+        let case_count = list.read_at[u32](ops_base, 3) as usize
+        if ops_len != 4 + case_count { return false }
+        let ops_len_u32 = ops_len as u32
+        mut i: u32 = 4
+        while i < ops_len_u32 {
+            if list.read_at[u32](ops_base, i as usize) == to_block { return true }
+            i += 1 as u32
+        }
+        return false
+    }
+    return false
+}
+
+fn check_table_switch(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    inst_off: u32,
+    ops_base: usize,
+    ops_len: usize,
+    value_types: usize,
+    slot_count: usize,
+) -> bool {
+    if ops_len < 4 {
+        mut body = list.new[u8]()
+        { let _ = push_text(&mut body, " table_switch is missing its range or target operands") }
+        { let _ = add_report(mod, reports, messages, func, inst_off, ir.no_index_value(), &body) }
+        return false
+    }
+    let case_count = list.read_at[u32](ops_base, 3) as usize
+    mut ok = true
+    if case_count == 0 {
+        mut body = list.new[u8]()
+        { let _ = push_text(&mut body, " table_switch must contain at least one target") }
+        { let _ = add_report(mod, reports, messages, func, inst_off, 3, &body) }
+        ok = false
+    }
+    if ops_len != 4 + case_count {
+        mut body = list.new[u8]()
+        { let _ = push_text(&mut body, " table_switch case count does not match its target operands") }
+        { let _ = add_report(mod, reports, messages, func, inst_off, 3, &body) }
+        ok = false
+    }
+    let scrutinee = list.read_at[u32](ops_base, 0)
+    if scrutinee as usize < slot_count {
+        let src_type = list.read_at[u32](value_types, scrutinee as usize)
+        if src_type != ir.no_index_value() {
+            let ty = { ir.type_at(mod, ir.TypeIdx{ .value = src_type }) }
+            if ty.kind != ir.int_type_kind() {
+                mut body = list.new[u8]()
+                { let _ = push_text(&mut body, " table_switch requires an integer scrutinee, found ") }
+                { let _ = push_text(&mut body, type_tag(ty)) }
+                { let _ = add_report(mod, reports, messages, func, inst_off, 0, &body) }
+                ok = false
+            }
+        }
+    }
+    let tail = ops_len - 4
+    let target_bound = if case_count < tail { case_count } else { tail }
+    mut i: usize = 0
+    while i < target_bound {
+        let target = list.read_at[u32](ops_base, 4 + i)
+        if target as usize >= func.blocks_len {
+            mut body = list.new[u8]()
+            { let _ = push_text(&mut body, " table_switch target bb") }
+            { let _ = push_uint(&mut body, target as u64) }
+            { let _ = push_text(&mut body, " is out of range") }
+            { let _ = add_report(mod, reports, messages, func, inst_off, (i + 4) as u32, &body) }
+            ok = false
+        }
+        i += 1 as usize
+    }
+    return ok
+}
+
+// Type rules for the conversion opcodes. The source type comes from the
+// operand's defining instruction (unknown for raw parameters, in which case
+// only the result side is checked).
+fn check_conversion_types(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    inst_off: u32,
+    inst: ir.Instruction,
+    ops_base: usize,
+    value_types: usize,
+    slot_count: usize,
+) -> bool {
+    let src_slot = list.read_at[u32](ops_base, 0)
+    let dst = { ir.type_at(mod, ir.TypeIdx{ .value = inst.type_idx }) }
+    if src_slot as usize < slot_count {
+        let backing = list.read_at[u32](value_types, src_slot as usize)
+        if backing != ir.no_index_value() {
+            let src = { ir.type_at(mod, ir.TypeIdx{ .value = backing }) }
+            return check_conversion_rule(mod, reports, messages, func, inst_off, inst.opcode, dst, true, src)
+        }
+    }
+    return check_conversion_rule(mod, reports, messages, func, inst_off, inst.opcode, dst, false, empty_type())
+}
+
+fn empty_type() -> ir.IrType {
+    return ir.IrType{ .kind = 0, .signed = 0, .bits = 0, .elem = 0, .fn_ret = 0, .fn_params_start = 0, .fn_params_len = 0 }
+}
+
+fn check_conversion_rule(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    inst_off: u32,
+    opcode: u8,
+    dst: ir.IrType,
+    src_known: bool,
+    src: ir.IrType,
+) -> bool {
+    let dst_int = dst.kind == ir.int_type_kind()
+    let dst_float = dst.kind == ir.float_type_kind()
+    let dst_ptr = dst.kind == ir.pointer_type_kind()
+    mut ok = true
+    if opcode == ir.sext_opcode() || opcode == ir.zext_opcode() {
+        if !dst_int {
+            { let _ = report_needs(mod, reports, messages, func, inst_off, opcode, " requires an integer result type") }
+            ok = false
+        }
+        if src_known {
+            if src.kind == ir.int_type_kind() {
+                if dst_int && dst.bits < src.bits {
+                    { let _ = report_width(mod, reports, messages, func, inst_off, opcode, " result must be at least as wide as its source (", src.bits, dst.bits) }
+                    ok = false
+                }
+            } else {
+                { let _ = report_needs_source(mod, reports, messages, func, inst_off, opcode, " requires an integer source, found ", src) }
+                ok = false
+            }
+        }
+        return ok
+    }
+    if opcode == ir.trunc_opcode() {
+        if !dst_int {
+            { let _ = report_needs(mod, reports, messages, func, inst_off, opcode, " requires an integer result type") }
+            ok = false
+        }
+        if src_known {
+            if src.kind == ir.int_type_kind() {
+                if dst_int && dst.bits > src.bits {
+                    { let _ = report_width(mod, reports, messages, func, inst_off, opcode, " result must be no wider than its source (", src.bits, dst.bits) }
+                    ok = false
+                }
+            } else {
+                { let _ = report_needs_source(mod, reports, messages, func, inst_off, opcode, " requires an integer source, found ", src) }
+                ok = false
+            }
+        }
+        return ok
+    }
+    if opcode == ir.fptosi_opcode() {
+        if !dst_int {
+            { let _ = report_needs(mod, reports, messages, func, inst_off, opcode, " requires an integer result type") }
+            ok = false
+        }
+        if src_known && src.kind != ir.float_type_kind() {
+            { let _ = report_needs_source(mod, reports, messages, func, inst_off, opcode, " requires a float source, found ", src) }
+            ok = false
+        }
+        return ok
+    }
+    if opcode == ir.sitofp_opcode() {
+        if !dst_float {
+            { let _ = report_needs(mod, reports, messages, func, inst_off, opcode, " requires a float result type") }
+            ok = false
+        }
+        if src_known && src.kind != ir.int_type_kind() {
+            { let _ = report_needs_source(mod, reports, messages, func, inst_off, opcode, " requires an integer source, found ", src) }
+            ok = false
+        }
+        return ok
+    }
+    if opcode == ir.fptrunc_opcode() || opcode == ir.fpext_opcode() {
+        if !dst_float {
+            { let _ = report_needs(mod, reports, messages, func, inst_off, opcode, " requires a float result type") }
+            ok = false
+        }
+        if src_known {
+            if src.kind == ir.float_type_kind() {
+                if dst_float {
+                    let wrong = if opcode == ir.fptrunc_opcode() { dst.bits > src.bits } else { dst.bits < src.bits }
+                    if wrong {
+                        let detail = if opcode == ir.fptrunc_opcode() { " result must be no wider than its source (" } else { " result must be at least as wide as its source (" }
+                        { let _ = report_width(mod, reports, messages, func, inst_off, opcode, detail, src.bits, dst.bits) }
+                        ok = false
+                    }
+                }
+            } else {
+                { let _ = report_needs_source(mod, reports, messages, func, inst_off, opcode, " requires a float source, found ", src) }
+                ok = false
+            }
+        }
+        return ok
+    }
+    if opcode == ir.inttoptr_opcode() {
+        if !dst_ptr {
+            { let _ = report_needs(mod, reports, messages, func, inst_off, opcode, " requires a pointer result type") }
+            ok = false
+        }
+        if src_known && src.kind != ir.int_type_kind() {
+            { let _ = report_needs_source(mod, reports, messages, func, inst_off, opcode, " requires an integer source, found ", src) }
+            ok = false
+        }
+        return ok
+    }
+    if opcode == ir.ptrtoint_opcode() {
+        if !dst_int {
+            { let _ = report_needs(mod, reports, messages, func, inst_off, opcode, " requires an integer result type") }
+            ok = false
+        }
+        if src_known && src.kind != ir.pointer_type_kind() {
+            { let _ = report_needs_source(mod, reports, messages, func, inst_off, opcode, " requires a pointer source, found ", src) }
+            ok = false
+        }
+        return ok
+    }
+    if opcode == ir.bitcast_opcode() {
+        if src_known {
+            let src_size = ir.type_size_bytes(src)
+            let dst_size = ir.type_size_bytes(dst)
+            if src_size != dst_size {
+                let from = src_size
+                let to = dst_size
+                mut body = list.new[u8]()
+                { let _ = push_text(&mut body, " bitcast requires source and result of the same byte size (") }
+                { let _ = push_uint(&mut body, from as u64) }
+                { let _ = push_text(&mut body, " vs ") }
+                { let _ = push_uint(&mut body, to as u64) }
+                { let _ = push_text(&mut body, ")") }
+                { let _ = add_report(mod, reports, messages, func, inst_off, 0, &body) }
+                ok = false
+            }
+        }
+        return ok
+    }
+    return ok
+}
+
+// The seed's @tagName spellings for IrType variants.
+fn type_tag(t: ir.IrType) -> String {
+    if t.kind == ir.void_type_kind() { return "void" }
+    if t.kind == ir.bool_type_kind() { return "bool_type" }
+    if t.kind == ir.int_type_kind() { return "int" }
+    if t.kind == ir.float_type_kind() { return "float" }
+    if t.kind == ir.pointer_type_kind() { return "pointer" }
+    if t.kind == ir.function_type_kind() { return "function" }
+    return "function_value"
+}
+
+fn report_needs(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    inst_off: u32,
+    opcode: u8,
+    tail: String,
+) -> bool {
+    mut body = list.new[u8]()
+    { let _ = push_text(&mut body, " ") }
+    { let _ = push_text(&mut body, ir.opcode_spelling(opcode)) }
+    { let _ = push_text(&mut body, tail) }
+    return { add_report(mod, reports, messages, func, inst_off, 0, &body) }
+}
+
+fn report_needs_source(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    inst_off: u32,
+    opcode: u8,
+    middle: String,
+    src: ir.IrType,
+) -> bool {
+    mut body = list.new[u8]()
+    { let _ = push_text(&mut body, " ") }
+    { let _ = push_text(&mut body, ir.opcode_spelling(opcode)) }
+    { let _ = push_text(&mut body, middle) }
+    { let _ = push_text(&mut body, type_tag(src)) }
+    return { add_report(mod, reports, messages, func, inst_off, 0, &body) }
+}
+
+fn report_width(
+    mod: &ir.IrModule,
+    reports: &mut list.List[Report],
+    messages: &mut list.List[u8],
+    func: ir.Function,
+    inst_off: u32,
+    opcode: u8,
+    middle: String,
+    from: u32,
+    to: u32,
+) -> bool {
+    mut body = list.new[u8]()
+    { let _ = push_text(&mut body, " ") }
+    { let _ = push_text(&mut body, ir.opcode_spelling(opcode)) }
+    { let _ = push_text(&mut body, middle) }
+    { let _ = push_uint(&mut body, from as u64) }
+    { let _ = push_text(&mut body, " -> ") }
+    { let _ = push_uint(&mut body, to as u64) }
+    { let _ = push_text(&mut body, " bits)") }
+    return { add_report(mod, reports, messages, func, inst_off, 0, &body) }
+}

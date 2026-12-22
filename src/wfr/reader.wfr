@@ -1,0 +1,1817 @@
+// Reader for the versioned wfr_abi textual IR format (the seed's
+// libs/backend/src/ir/reader.zig).
+//
+// Parsing preserves declaration order and every serialized index. Successful
+// parsing includes structural reference checks and IR verification, so the
+// returned module is ready for native object emission. Diagnostics carry
+// one-based line/column positions; module-level verification failures report
+// 0/0.
+
+import ir
+import lib::list
+import lib::mem
+import lib::parse
+import lib::string_builder
+import verify
+
+let diag_syntax: u8 = 0
+let diag_verification: u8 = 1
+
+fn syntax_kind() -> u8 { return diag_syntax }
+fn verification_kind() -> u8 { return diag_verification }
+
+// Byte cursor position plus the module text (flat scalar descriptors).
+struct Text {
+    bytes: []u8,
+}
+
+struct Cursor {
+    pos: usize,
+    line: usize,
+    column: usize,
+}
+
+struct Diagnostic {
+    kind: u8,
+    line: usize,
+    column: usize,
+    msg_data: usize,
+    msg_len: usize,
+    msg_capacity: usize,
+}
+
+struct StagedRelocation {
+    owner: u32,
+    slot: u32,
+    name_start: u32,
+    name_len: u32,
+    line: usize,
+    column: usize,
+}
+
+fn diagnostic_kind(d: &Diagnostic) -> u8 {
+    return d.kind
+}
+
+fn diagnostic_line(d: &Diagnostic) -> usize {
+    return d.line
+}
+
+fn diagnostic_column(d: &Diagnostic) -> usize {
+    return d.column
+}
+
+// The diagnostic message bytes (region-owned; valid until the next parse).
+fn diagnostic_message(d: &Diagnostic) -> []u8 {
+    return mem.raw_slice[u8](d.msg_data, d.msg_len)
+}
+
+// ---------------------------------------------------------------------------
+// Cursor primitives
+// ---------------------------------------------------------------------------
+
+fn at_end(t: Text, cur: &Cursor) -> bool {
+    return cur.pos == (t.bytes.len as usize)
+}
+
+fn peek(t: Text, cur: &Cursor) -> u8 {
+    if cur.pos >= (t.bytes.len as usize) { return 0 }
+    return t.bytes[cur.pos]
+}
+
+fn starts_with(t: Text, cur: &Cursor, s: String) -> bool {
+    let n = s.len as usize
+    if cur.pos + n > (t.bytes.len as usize) { return false }
+    mut i: usize = 0
+    while i < n {
+        let b = t.bytes[cur.pos + i]
+        if b != s[i] { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn consume(t: Text, cur: &mut Cursor, s: String) -> bool {
+    if !starts_with(t, &cur.*, s) { return false }
+    let n = s.len as usize
+    mut i: usize = 0
+    while i < n {
+        advance(t, cur)
+        i += 1 as usize
+    }
+    return true
+}
+
+fn advance(t: Text, cur: &mut Cursor) {
+    let b = t.bytes[cur.pos]
+    cur.pos += 1 as usize
+    if b == '\n' {
+        cur.line += 1 as usize
+        cur.column = 1
+    } else {
+        cur.column += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+
+fn diag_store_text(d: &mut Diagnostic, text: String) -> bool {
+    mut view = list.List[u8]{ .data = d.msg_data, .len = d.msg_len, .capacity = d.msg_capacity }
+    let r = { list.append(&mut view, ' ') }
+    match r { Ok(_) => {}, Err(_) => { return false } }
+    mut i: usize = 0
+    while i < text.len as usize {
+        let a = { list.append(&mut view, text[i]) }
+        match a { Ok(_) => {}, Err(_) => { return false } }
+        i += 1 as usize
+    }
+    d.msg_data = view.data
+    d.msg_len = view.len
+    d.msg_capacity = view.capacity
+    return true
+}
+
+fn diag_store_uint(d: &mut Diagnostic, value: u64) -> bool {
+    return diag_store_text(d, utoa(value))
+}
+
+// Records the failure and returns false (callers `return fail_at(...)`).
+fn fail_at(d: &mut Diagnostic, kind: u8, line: usize, column: usize, text: String) -> bool {
+    d.kind = kind
+    d.line = line
+    d.column = column
+    { d.msg_len = 0 }
+    let _ = diag_store_text(d, text)
+    return false
+}
+
+// Consumes the target token inside one exclusive borrow; 255 when neither
+// spelling matches.
+fn scan_target(t: Text, cur: &mut Cursor) -> u8 {
+    {
+        if consume(t, cur, "linux_x86_64") { return ir.linux_target() }
+    }
+    {
+        if consume(t, cur, "windows_x86_64") { return ir.windows_target() }
+    }
+    return 255
+}
+
+fn fail(t: Text, line: usize, column: usize, d: &mut Diagnostic, text: String) -> bool {
+    return fail_at(d, diag_syntax, line, column, text)
+}
+
+fn fail_verification(t: Text, line: usize, column: usize, d: &mut Diagnostic, text: String) -> bool {
+    return fail_at(d, diag_verification, line, column, text)
+}
+
+// ---------------------------------------------------------------------------
+// Numeric and lexical scanning
+// ---------------------------------------------------------------------------
+
+// Consumes the run of decimal digits and parses it into out (bounded by
+// max_value). Failure modes mirror the seed's parseUnsigned: no digits vs
+// out-of-range.
+fn scan_unsigned(t: Text, cur: &mut Cursor, d: &mut Diagnostic, max_value: u64, out: &mut u64) -> bool {
+    let start = cur.pos
+    while !at_end(t, &cur.*) {
+        let b = peek(t, &cur.*)
+        if b < '0' || b > '9' { break }
+        advance(t, cur)
+    }
+    if start == cur.pos {
+        return fail(t, cur.line, cur.column, d, "expected an unsigned decimal integer")
+    }
+    let digits = t.bytes[start..cur.pos]
+    let parsed = { parse.parse_u64(digits) }
+    match parsed {
+        Ok(v) => {
+            if v > max_value {
+                return fail(t, cur.line, cur.column, d, "unsigned decimal integer is out of range")
+            }
+            out.* = v
+            return true
+        },
+        Err(_) => {
+            return fail(t, cur.line, cur.column, d, "unsigned decimal integer is out of range")
+        },
+    }
+}
+
+fn scan_signed(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut i64) -> bool {
+    let start = cur.pos
+    if peek(t, &cur.*) == '-' {
+        advance(t, cur)
+    }
+    let digits_start = cur.pos
+    while !at_end(t, &cur.*) {
+        let b = peek(t, &cur.*)
+        if b < '0' || b > '9' { break }
+        advance(t, cur)
+    }
+    if digits_start == cur.pos {
+        return fail(t, cur.line, cur.column, d, "expected a signed decimal integer")
+    }
+    let digits = t.bytes[start..cur.pos]
+    let parsed = { parse.parse_i64(digits) }
+    match parsed {
+        Ok(v) => {
+            out.* = v
+            return true
+        },
+        Err(_) => {
+            return fail(t, cur.line, cur.column, d, "signed decimal integer is out of range")
+        },
+    }
+}
+
+fn is_digit(b: u8) -> bool {
+    return b >= '0' && b <= '9'
+}
+
+fn is_hex(b: u8) -> bool {
+    return is_digit(b) || (b >= 'a' && b <= 'f')
+}
+
+fn is_symbol_start(b: u8) -> bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '.' || b == '$'
+}
+
+fn is_symbol_rest(b: u8) -> bool {
+    return is_symbol_start(b) || is_digit(b) || b == '-'
+}
+
+// A version 1 `symbol` (docs/wfr_abi.md §3). The slice points into the module
+// text and stays valid for the parse.
+fn scan_symbol(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out_start: &mut usize, out_len: &mut usize) -> bool {
+    if at_end(t, &cur.*) || !is_symbol_start(peek(t, &cur.*)) {
+        return fail(t, cur.line, cur.column, d, "expected a symbol")
+    }
+    let start = cur.pos
+    advance(t, cur)
+    while !at_end(t, &cur.*) {
+        let b = peek(t, &cur.*)
+        if !is_symbol_rest(b) { break }
+        advance(t, cur)
+    }
+    out_start.* = start
+    out_len.* = cur.pos - start
+    return true
+}
+
+// An instruction opcode word: [a-z0-9_]+.
+fn scan_word(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out_start: &mut usize, out_len: &mut usize) -> bool {
+    let start = cur.pos
+    while !at_end(t, &cur.*) {
+        let b = peek(t, &cur.*)
+        if !((b >= 'a' && b <= 'z') || is_digit(b) || b == '_') { break }
+        advance(t, cur)
+    }
+    if start == cur.pos {
+        return fail(t, cur.line, cur.column, d, "expected an instruction opcode")
+    }
+    out_start.* = start
+    out_len.* = cur.pos - start
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Expect helpers
+// ---------------------------------------------------------------------------
+
+fn expect_newline(t: Text, cur: &mut Cursor, d: &mut Diagnostic) -> bool {
+    if at_end(t, &cur.*) || peek(t, &cur.*) != '\n' {
+        return fail(t, cur.line, cur.column, d, "expected a newline")
+    }
+    advance(t, cur)
+    return true
+}
+
+fn expect(t: Text, cur: &mut Cursor, d: &mut Diagnostic, s: String) -> bool {
+    if !consume(t, cur, s) {
+        return fail(t, cur.line, cur.column, d, "expected")
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Module parsing
+// ---------------------------------------------------------------------------
+
+// Parses and verifies one wfr_abi module into out (the caller pre-creates it;
+// the target line sets out.target). Returns false with diag filled on the
+// first syntax or verification error.
+fn parse_module(mod: &mut ir.IrModule, source: []u8, d: &mut Diagnostic) -> bool {
+    { d.kind = diag_syntax }
+    { d.line = 0 }
+    { d.column = 0 }
+    { d.msg_len = 0 }
+    let t = Text{ .bytes = source }
+    mut cur = Cursor{ .pos = 0, .line = 1, .column = 1 }
+    return parse_module_items(mod, &mut cur, t, d)
+}
+
+fn parse_module_items(mod: &mut ir.IrModule, cur: &mut Cursor, t: Text, d: &mut Diagnostic) -> bool {
+    if !expect(t, cur, d, "wfr_abi ") { return false }
+    let version_line = cur.line
+    let version_column = cur.column
+    mut version: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut version) { return false }
+    if version != 1 {
+        return fail_at(d, diag_syntax, version_line, version_column, "unsupported wfr_abi version")
+    }
+    if !expect_newline(t, cur, d) { return false }
+    if !expect(t, cur, d, "target ") { return false }
+    let target_value = scan_target(t, cur)
+    if target_value == 255 {
+        return fail(t, cur.line, cur.column, d, "unknown target; expected linux_x86_64 or windows_x86_64")
+    }
+    mod.target = target_value
+    if !expect_newline(t, cur, d) { return false }
+    if !expect_newline(t, cur, d) { return false }
+
+    mut type_count: usize = 0
+    while starts_with(t, &cur.*, "type ") {
+        if !parse_type_declaration(t, cur, mod, d) { return false }
+        type_count += 1 as usize
+    }
+    if type_count > 0 {
+        if !validate_type_table(t, cur, mod, d) { return false }
+        if !expect_newline(t, cur, d) { return false }
+    }
+
+    mut extern_count: usize = 0
+    while starts_with(t, &cur.*, "extern ") {
+        if !parse_extern_declaration(t, cur, mod, d) { return false }
+        extern_count += 1 as usize
+    }
+    if extern_count > 0 {
+        if !expect_newline(t, cur, d) { return false }
+    }
+
+    mut pending_relocs = list.new[StagedRelocation]()
+    mut global_count: usize = 0
+    while starts_with(t, &cur.*, "global ") {
+        if !parse_global_declaration(t, cur, mod, &mut pending_relocs, d) { return false }
+        global_count += 1 as usize
+    }
+    if global_count > 0 {
+        if !expect_newline(t, cur, d) { return false }
+    }
+    if !resolve_pending_relocations(t, cur, mod, &mut pending_relocs, d) { return false }
+
+    while !at_end(t, &cur.*) {
+        if !starts_with(t, &cur.*, "fn @") {
+            return fail(t, cur.line, cur.column, d, "expected a function declaration or end of input")
+        }
+        if !parse_function(t, cur, mod, d) { return false }
+    }
+    if !validate_function_references(t, cur, mod, d) { return false }
+    if !validate_fn_array_references(t, cur, mod, d) { return false }
+    return run_verifier(mod, d)
+}
+
+fn parse_type_declaration(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, d: &mut Diagnostic) -> bool {
+    if !expect(t, cur, d, "type %t") { return false }
+    mut index: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut index) { return false }
+    if index != mod.types_len as u64 {
+        return fail(t, cur.line, cur.column, d, "type index does not match declaration index")
+    }
+    if !expect(t, cur, d, " = ") { return false }
+
+    mut added = ir.TypeIdx{ .value = 0 }
+    if consume(t, cur, "void") {
+        if !add_type_record(mod, ir.IrType{ .kind = ir.void_type_kind(), .signed = 0, .bits = 0, .elem = 0, .fn_ret = 0, .fn_params_start = 0, .fn_params_len = 0 }, &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "bool") {
+        if !add_type_record(mod, ir.IrType{ .kind = ir.bool_type_kind(), .signed = 0, .bits = 0, .elem = 0, .fn_ret = 0, .fn_params_start = 0, .fn_params_len = 0 }, &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "f16") {
+        if !add_float_type_record(mod, ir.float_f16_width(), &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "f32") {
+        if !add_float_type_record(mod, ir.float_f32_width(), &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "f64") {
+        if !add_float_type_record(mod, ir.float_f64_width(), &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "i") {
+        mut bits: u64 = 0
+        if !scan_unsigned(t, cur, d, 65535, &mut bits) { return false }
+        if !add_int_type_record(mod, true, bits, &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "u") {
+        mut bits: u64 = 0
+        if !scan_unsigned(t, cur, d, 65535, &mut bits) { return false }
+        if !add_int_type_record(mod, false, bits, &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "ptr ") {
+        mut elem: u32 = 0
+        if !parse_type_ref(t, cur, d, &mut elem) { return false }
+        if !add_type_record(mod, ir.IrType{ .kind = ir.pointer_type_kind(), .signed = 0, .bits = 0, .elem = elem, .fn_ret = 0, .fn_params_start = 0, .fn_params_len = 0 }, &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "fn_value ") {
+        mut signature: u32 = 0
+        if !parse_type_ref(t, cur, d, &mut signature) { return false }
+        if !add_type_record(mod, ir.IrType{ .kind = ir.fn_value_type_kind(), .signed = 0, .bits = 0, .elem = signature, .fn_ret = 0, .fn_params_start = 0, .fn_params_len = 0 }, &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else if consume(t, cur, "fn(") {
+        let params = mem.alloc(64 * (@sizeOf(u32) as usize))
+        if params == 0 { return oom(t, cur.line, cur.column, d) }
+        mut count: usize = 0
+        if !consume(t, cur, ")") {
+            while true {
+                if count >= 64 { return fail(t, cur.line, cur.column, d, "too many function parameters") }
+                mut param: u32 = 0
+                if !parse_type_ref(t, cur, d, &mut param) { return false }
+                list.write_at[u32](params, count, param)
+                count += 1 as usize
+                if consume(t, cur, ")") { break }
+                if !expect(t, cur, d, ", ") { return false }
+            }
+        }
+        if !expect(t, cur, d, " -> ") { return false }
+        let return_type = mem.alloc(@sizeOf(u32) as usize)
+        if return_type == 0 { return oom(t, cur.line, cur.column, d) }
+        mut ret: u32 = 0
+        if !parse_type_ref(t, cur, d, &mut ret) { return false }
+        list.write_at[u32](return_type, 0, ret)
+        if !add_function_type_record(mod, return_type, params, count, &mut added) { return oom(t, cur.line, cur.column, d) }
+    } else {
+        return fail(t, cur.line, cur.column, d, "unknown type definition")
+    }
+    return expect_newline(t, cur, d)
+}
+
+fn oom(t: Text, line: usize, column: usize, d: &mut Diagnostic) -> bool {
+    return fail(t, line, column, d, "out of memory")
+}
+
+// Appends one type record to the module pool.
+fn add_type_record(mod: &mut ir.IrModule, record: ir.IrType, out: &mut ir.TypeIdx) -> bool {
+    out.value = 0
+    mut items = { ir.types_of(&mod.*) }
+    let appended = { list.append(&mut items, record) }
+    match appended {
+        Ok(idx) => {
+            { ir.set_types(mod, items) }
+            let idxv: usize = idx
+            out.value = idxv as u32
+            return true
+        },
+        Err(_) => { return false },
+    }
+}
+
+fn add_int_type_record(mod: &mut ir.IrModule, is_signed: bool, bits: u64, out: &mut ir.TypeIdx) -> bool {
+    let s: u8 = if is_signed { 1 as u8 } else { 0 as u8 }
+    return add_type_record(mod, ir.IrType{ .kind = ir.int_type_kind(), .signed = s, .bits = bits as u32, .elem = 0, .fn_ret = 0, .fn_params_start = 0, .fn_params_len = 0 }, out)
+}
+
+fn add_float_type_record(mod: &mut ir.IrModule, bits: u32, out: &mut ir.TypeIdx) -> bool {
+    return add_type_record(mod, ir.IrType{ .kind = ir.float_type_kind(), .signed = 0, .bits = bits, .elem = 0, .fn_ret = 0, .fn_params_start = 0, .fn_params_len = 0 }, out)
+}
+
+// Appends a function type: params move into the module's shared param pool.
+fn add_function_type_record(mod: &mut ir.IrModule, return_type_addr: usize, params_addr: usize, params_count: usize, out: &mut ir.TypeIdx) -> bool {
+    out.value = 0
+    mut pool = { ir.type_params_of(&mod.*) }
+    let start = pool.len
+    mut i: usize = 0
+    while i < params_count {
+        let param = list.read_at[u32](params_addr, i)
+        let appended = { list.append(&mut pool, param) }
+        match appended {
+            Ok(_) => {},
+            Err(_) => { return false },
+        }
+        i += 1 as usize
+    }
+    { ir.set_type_params(mod, pool) }
+    let ret = list.read_at[u32](return_type_addr, 0)
+    return add_type_record(mod, ir.IrType{ .kind = ir.function_type_kind(), .signed = 0, .bits = 0, .elem = 0, .fn_ret = ret, .fn_params_start = start as u32, .fn_params_len = params_count as u32 }, out)
+}
+
+// Every composite type's references must resolve within the table parsed so
+// far.
+fn validate_type_table(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, d: &mut Diagnostic) -> bool {
+    let types = { ir.types_of(&mod.*) }
+    mut i: usize = 0
+    while i < types.len {
+        let ty = list.read_at[ir.IrType](types.data, i)
+        if ty.kind == ir.pointer_type_kind() {
+            if !validate_type_ref(t, cur, mod, ty.elem, d) { return false }
+        } else if ty.kind == ir.fn_value_type_kind() {
+            if !validate_type_ref(t, cur, mod, ty.elem, d) { return false }
+        } else if ty.kind == ir.function_type_kind() {
+            if !validate_type_ref(t, cur, mod, ty.fn_ret, d) { return false }
+            let pool = { ir.type_params_of(&mod.*) }
+            let base = pool.data + ty.fn_params_start as usize * (@sizeOf(u32) as usize)
+            mut p: usize = 0
+            while p < ty.fn_params_len as usize {
+                let param = list.read_at[u32](base, p)
+                if !validate_type_ref(t, cur, mod, param, d) { return false }
+                p += 1 as usize
+            }
+        }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn validate_type_ref(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, index: u32, d: &mut Diagnostic) -> bool {
+    if index as usize >= mod.types_len {
+        return fail_verification(t, cur.line, cur.column, d, "type reference is out of range")
+    }
+    return true
+}
+
+fn parse_extern_declaration(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, d: &mut Diagnostic) -> bool {
+    if !expect(t, cur, d, "extern ") { return false }
+    mut name_start: usize = 0
+    mut name_len: usize = 0
+    if !scan_symbol(t, cur, d, &mut name_start, &mut name_len) { return false }
+    let externs = { ir.externs_of(&mod.*) }
+    mut i: usize = 0
+    while i < externs.len {
+        let ext = list.read_at[ir.Extern](externs.data, i)
+        let stored = { ir.string_bytes(&mod.*, ext.name_start, ext.name_len) }
+        let candidate = t.bytes[name_start..(name_start + name_len)]
+        if string_eq(stored, candidate) {
+            return fail(t, cur.line, cur.column, d, "duplicate extern declaration")
+        }
+        i += 1 as usize
+    }
+    mut name_ref = ir.StringRef{ .start = 0, .len = 0 }
+    if !intern_slice(mod, t.bytes[name_start..(name_start + name_len)], &mut name_ref) { return oom(t, cur.line, cur.column, d) }
+    mut items = { ir.externs_of(&mod.*) }
+    let appended = { list.append(&mut items, ir.Extern{ .name_start = name_ref.start, .name_len = name_ref.len }) }
+    match appended {
+        Ok(_) => { ir.set_externs(mod, items) },
+        Err(_) => { return oom(t, cur.line, cur.column, d) },
+    }
+    return expect_newline(t, cur, d)
+}
+
+// Appends bytes to the module's interned string buffer.
+fn parse_global_declaration(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, pending: &mut list.List[StagedRelocation], d: &mut Diagnostic) -> bool {
+    if !expect(t, cur, d, "global @") { return false }
+    mut name_start: usize = 0
+    mut name_len: usize = 0
+    if !scan_symbol(t, cur, d, &mut name_start, &mut name_len) { return false }
+    if !expect(t, cur, d, " = ") { return false }
+
+    if consume(t, cur, "string ") {
+        mut payload = list.new[u8]()
+        if !parse_string_literal(t, cur, d, &mut payload) { return false }
+        let bytes = mem.raw_slice[u8](payload.data, payload.len)
+        if !add_string_global_record(mod, t.bytes[name_start..(name_start + name_len)], bytes) { return oom(t, cur.line, cur.column, d) }
+        return expect_newline(t, cur, d)
+    }
+    if consume(t, cur, "fn_array ") {
+        if !expect(t, cur, d, "[") { return false }
+        mut funcs = list.new[u32]()
+        if !consume(t, cur, "]") {
+            while true {
+                mut func: u32 = 0
+                if !parse_function_ref(t, cur, d, &mut func) { return false }
+                let a = { list.append(&mut funcs, func) }
+                match a { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+                if consume(t, cur, "]") { break }
+                if !expect(t, cur, d, ", ") { return false }
+            }
+        }
+        if !add_fn_array_global_record(mod, t.bytes[name_start..(name_start + name_len)], &funcs) { return oom(t, cur.line, cur.column, d) }
+        return expect_newline(t, cur, d)
+    }
+    mut mutable: u8 = 0 as u8
+    if consume(t, cur, "const ") {
+        mutable = 0 as u8
+    } else if consume(t, cur, "mut ") {
+        mutable = 1 as u8
+    } else {
+        return fail(t, cur.line, cur.column, d, "expected string, const data, mut data, or fn_array global")
+    }
+    if !expect(t, cur, d, "data ") { return false }
+    if !expect(t, cur, d, "[") { return false }
+    mut bytes = list.new[u8]()
+    if !consume(t, cur, "]") {
+        while true {
+            mut byte: u64 = 0
+            if !scan_unsigned(t, cur, d, 255, &mut byte) { return false }
+            let a = { list.append(&mut bytes, byte as u8) }
+            match a { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            if consume(t, cur, "]") { break }
+            if !expect(t, cur, d, ", ") { return false }
+        }
+    }
+
+    mut relocs = list.new[u32]()
+    if consume(t, cur, " reloc [") {
+        if !consume(t, cur, "]") {
+            while true {
+                let line = cur.line
+                let column = cur.column
+                mut offset: u64 = 0
+                if !scan_unsigned(t, cur, d, (-1 as i64) as u64, &mut offset) { return false }
+                if !expect(t, cur, d, ":@") { return false }
+                mut target_start: usize = 0
+                mut target_len: usize = 0
+                if !scan_symbol(t, cur, d, &mut target_start, &mut target_len) { return false }
+                // Placeholder target; resolve_pending_relocations binds it.
+                let lo: u32 = (offset & 4294967295) as u32
+                let hi: u32 = (offset / 4294967296) as u32
+                let one = { list.append(&mut relocs, lo) }
+                match one { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+                let two = { list.append(&mut relocs, hi) }
+                match two { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+                let three = { list.append(&mut relocs, 0 as u32) }
+                match three { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+                let staged = StagedRelocation{
+                    .owner = 0,
+                    .slot = 0,
+                    .name_start = target_start as u32,
+                    .name_len = target_len as u32,
+                    .line = line,
+                    .column = column,
+                }
+                let four = { list.append(pending, staged) }
+                match four { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+                if consume(t, cur, "]") { break }
+                if !expect(t, cur, d, ", ") { return false }
+            }
+        }
+    }
+    if !add_data_global_record(mod, t.bytes[name_start..(name_start + name_len)], &bytes, mutable, &relocs, pending) { return oom(t, cur.line, cur.column, d) }
+    return expect_newline(t, cur, d)
+}
+
+fn add_string_global_record(mod: &mut ir.IrModule, name: []u8, bytes: []u8) -> bool {
+    mut name_ref = ir.StringRef{ .start = 0, .len = 0 }
+    if !intern_slice(mod, name, &mut name_ref) { return false }
+    mut data_ref = ir.StringRef{ .start = 0, .len = 0 }
+    if !intern_slice(mod, bytes, &mut data_ref) { return false }
+    return append_global_record(mod, name_ref, ir.global_kind_string(), 0, data_ref, 0, 0)
+}
+
+fn add_fn_array_global_record(mod: &mut ir.IrModule, name: []u8, funcs: &list.List[u32]) -> bool {
+    mut name_ref = ir.StringRef{ .start = 0, .len = 0 }
+    if !intern_slice(mod, name, &mut name_ref) { return false }
+    mut pool = { ir.entries_of(&mod.*) }
+    let start = pool.len
+    mut i: usize = 0
+    while i < funcs.len {
+        let entry = list.read_at[u32](funcs.data, i)
+        let r = { list.append(&mut pool, entry) }
+        match r { Ok(_) => {}, Err(_) => { return false } }
+        i += 1 as usize
+    }
+    { ir.set_entries(mod, pool) }
+    return append_global_record(mod, name_ref, ir.global_kind_fn_array(), 0, ir.StringRef{ .start = 0, .len = 0 }, start as u32, funcs.len as u32)
+}
+
+fn add_data_global_record(mod: &mut ir.IrModule, name: []u8, bytes: &list.List[u8], mutable: u8, relocs: &list.List[u32], pending: &mut list.List[StagedRelocation]) -> bool {
+    mut name_ref = ir.StringRef{ .start = 0, .len = 0 }
+    if !intern_slice(mod, name, &mut name_ref) { return false }
+    mut data_ref = ir.StringRef{ .start = 0, .len = 0 }
+    let payload = mem.raw_slice[u8](bytes.data, bytes.len)
+    if !intern_slice(mod, payload, &mut data_ref) { return false }
+
+    mut pool = { ir.entries_of(&mod.*) }
+    let start = pool.len
+    let reloc_count = relocs.len / 3
+    mut i: usize = 0
+    while i < relocs.len {
+        let v = list.read_at[u32](relocs.data, i)
+        let r = { list.append(&mut pool, v) }
+        match r { Ok(_) => {}, Err(_) => { return false } }
+        i += 1 as usize
+    }
+    { ir.set_entries(mod, pool) }
+    // Stage the owner/slot for relocation resolution.
+    let owner_index = mod.globals_len as u32
+    mut k: usize = 0
+    while k < reloc_count {
+        let slot = (pending.len - reloc_count + k) as u32
+        mut staged = list.read_at[StagedRelocation](pending.data, slot as usize)
+        staged.owner = owner_index
+        staged.slot = k as u32
+        list.write_at[StagedRelocation](pending.data, slot as usize, staged)
+        k += 1 as usize
+    }
+    return append_global_record(mod, name_ref, ir.global_kind_data(), mutable, data_ref, start as u32, reloc_count as u32)
+}
+
+// Appends a []u8 payload (the empty payload interns as a zero-length ref).
+fn intern_slice(mod: &mut ir.IrModule, bytes: []u8, out: &mut ir.StringRef) -> bool {
+    out.start = 0
+    out.len = 0
+    let start = mod.strings_len
+    mut buf = { ir.strings_of(&mod.*) }
+    let total = bytes.len as usize
+    mut i: usize = 0
+    while i < total {
+        let r = { list.append(&mut buf, bytes[i]) }
+        match r { Ok(_) => {}, Err(_) => { return false } }
+        i += 1 as usize
+    }
+    { ir.set_strings(mod, buf) }
+    out.start = start as u32
+    out.len = bytes.len as u32
+    return true
+}
+
+fn append_global_record(mod: &mut ir.IrModule, name_ref: ir.StringRef, kind: u8, mutable: u8, data_ref: ir.StringRef, entries_start: u32, entries_len: u32) -> bool {
+    let record = ir.Global{
+        .name_start = name_ref.start,
+        .name_len = name_ref.len,
+        .kind = kind,
+        .mutable = mutable,
+        .bytes_start = data_ref.start,
+        .bytes_len = data_ref.len,
+        .entries_start = entries_start,
+        .entries_len = entries_len,
+    }
+    mut items = { ir.globals_of(&mod.*) }
+    let appended = { list.append(&mut items, record) }
+    match appended {
+        Ok(_) => {
+            { ir.set_globals(mod, items) }
+            return true
+        },
+        Err(_) => { return false },
+    }
+}
+
+// Binds every staged relocation to its target global's index.
+fn resolve_pending_relocations(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, pending: &mut list.List[StagedRelocation], d: &mut Diagnostic) -> bool {
+    mut i: usize = 0
+    while i < pending.len {
+        let staged = list.read_at[StagedRelocation](pending.data, i)
+        let name = t.bytes[(staged.name_start as usize)..((staged.name_start as usize) + (staged.name_len as usize))]
+        let target = find_global(&mod.*, name)
+        if target == ir.no_index_value() {
+            return fail_at(d, diag_verification, staged.line, staged.column, "relocation refers to unknown global")
+        }
+        let globals = { ir.globals_of(&mod.*) }
+        let entries = { ir.entries_of(&mod.*) }
+        let owner = list.read_at[ir.Global](globals.data, staged.owner as usize)
+        let slot = owner.entries_start as usize + staged.slot as usize * 3
+        list.write_at[u32](entries.data, slot + 2 as usize, target)
+        { ir.set_entries(mod, entries) }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn find_global(mod: &ir.IrModule, name: []u8) -> u32 {
+    let globals = { ir.globals_of(&mod.*) }
+    mut i: usize = 0
+    while i < globals.len {
+        let g = list.read_at[ir.Global](globals.data, i)
+        let stored = { ir.string_bytes(mod, g.name_start, g.name_len) }
+        if string_eq(stored, name) { return i as u32 }
+        i += 1 as usize
+    }
+    return ir.no_index_value()
+}
+
+fn find_extern(mod: &ir.IrModule, name: []u8) -> u32 {
+    let externs = { ir.externs_of(&mod.*) }
+    mut i: usize = 0
+    while i < externs.len {
+        let ext = list.read_at[ir.Extern](externs.data, i)
+        let stored = { ir.string_bytes(mod, ext.name_start, ext.name_len) }
+        if string_eq(stored, name) { return i as u32 }
+        i += 1 as usize
+    }
+    return ir.no_index_value()
+}
+
+// ---------------------------------------------------------------------------
+// Functions, blocks, instructions
+// ---------------------------------------------------------------------------
+
+// Per-function parse state: the block/instruction staging lives in the
+// caller's lists (flat u32 columns; a struct must not hold List fields).
+// Per staged block: (anchor, length, staging offset) — the anchor is the
+// block's explicit first_inst, or no_index while unanchored. Per staged
+// instruction: (opcode, type_idx, ops_start, ops_len).
+struct StagedFunction {
+    blocks: u32,
+    current_block: u32,
+    current_block_insts: usize,
+    param_count: u32,
+}
+
+fn parse_function(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, d: &mut Diagnostic) -> bool {
+    if !expect(t, cur, d, "fn @") { return false }
+    mut name_start: usize = 0
+    mut name_len: usize = 0
+    if !scan_symbol(t, cur, d, &mut name_start, &mut name_len) { return false }
+    if !expect(t, cur, d, "() {") { return false }
+    if !expect_newline(t, cur, d) { return false }
+    if !expect(t, cur, d, "  .return-type ") { return false }
+    mut return_type: u32 = 0
+    if !parse_type_ref(t, cur, d, &mut return_type) { return false }
+    if !validate_type_ref(t, cur, mod, return_type, d) { return false }
+    if !expect_newline(t, cur, d) { return false }
+    if !expect(t, cur, d, "  .param-count ") { return false }
+    mut param_count: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut param_count) { return false }
+    if !expect_newline(t, cur, d) { return false }
+
+    mut staged = StagedFunction{
+        .blocks = 0,
+        .current_block = 0,
+        .current_block_insts = 0,
+        .param_count = param_count as u32,
+    }
+    mut blk_first = list.new[u32]()
+    mut blk_len = list.new[u32]()
+    mut blk_istart = list.new[u32]()
+    mut insts = list.new[u32]()
+    mut ops = list.new[u32]()
+
+    while starts_with(t, &cur.*, "  bb") {
+        if !parse_block(t, cur, mod, &mut staged, &mut blk_first, &mut blk_len, &mut blk_istart, &mut insts, &mut ops, d) { return false }
+    }
+    if !expect(t, cur, d, "}") { return false }
+    if !expect_newline(t, cur, d) { return false }
+    if !expect_newline(t, cur, d) { return false }
+
+    let func_index = mod.funcs_len as u32
+    if !append_function_record(mod, t.bytes[name_start..(name_start + name_len)], return_type, param_count as u32) { return oom(t, cur.line, cur.column, d) }
+    if !materialize_function(t, cur, mod, blk_first, blk_len, blk_istart, insts, ops, staged.blocks, func_index, d) { return false }
+    return validate_function_body(t, cur, mod, func_index, d)
+}
+
+fn append_function_record(mod: &mut ir.IrModule, name: []u8, return_type: u32, param_count: u32) -> bool {
+    mut name_ref = ir.StringRef{ .start = 0, .len = 0 }
+    if !intern_slice(mod, name, &mut name_ref) { return false }
+    let record = ir.Function{
+        .name_start = name_ref.start,
+        .name_len = name_ref.len,
+        .return_type = return_type,
+        .param_count = param_count,
+        .blocks_data = 0,
+        .blocks_len = 0,
+        .blocks_capacity = 0,
+        .insts_data = 0,
+        .insts_len = 0,
+        .insts_capacity = 0,
+        .ops_data = 0,
+        .ops_len = 0,
+        .ops_capacity = 0,
+    }
+    mut items = { ir.funcs_of(&mod.*) }
+    let appended = { list.append(&mut items, record) }
+    match appended {
+        Ok(_) => {
+            { ir.set_funcs(mod, items) }
+            return true
+        },
+        Err(_) => { return false },
+    }
+}
+
+fn parse_block(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, staged: &mut StagedFunction, blk_first: &mut list.List[u32], blk_len: &mut list.List[u32], blk_istart: &mut list.List[u32], insts: &mut list.List[u32], ops: &mut list.List[u32], d: &mut Diagnostic) -> bool {
+    if !expect(t, cur, d, "  bb") { return false }
+    mut index: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut index) { return false }
+    if index != staged.blocks as u64 {
+        return fail(t, cur.line, cur.column, d, "block index does not match declaration index")
+    }
+    if !expect(t, cur, d, ":") { return false }
+    if !expect_newline(t, cur, d) { return false }
+
+    let a = { list.append(blk_first, ir.no_index_value()) }
+    match a { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+    let b = { list.append(blk_len, 0 as u32) }
+    match b { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+    let c = { list.append(blk_istart, (insts.len / 4) as u32) }
+    match c { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+    staged.current_block = staged.blocks
+    staged.blocks += 1 as u32
+    staged.current_block_insts = 0
+    while starts_with(t, &cur.*, "    ") {
+        if !expect(t, cur, d, "    ") { return false }
+        if !parse_instruction(t, cur, mod, staged, blk_first, blk_len, insts, ops, d) { return false }
+    }
+    return true
+}
+
+fn parse_instruction(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, staged: &mut StagedFunction, blk_first: &mut list.List[u32], blk_len: &mut list.List[u32], insts: &mut list.List[u32], ops: &mut list.List[u32], d: &mut Diagnostic) -> bool {
+    mut result: u64 = 0
+    mut has_result = false
+    if peek(t, &cur.*) == '%' {
+        if !parse_value_ref_into(t, cur, d, &mut result) { return false }
+        if !expect(t, cur, d, " = ") { return false }
+        has_result = true
+    }
+
+    mut name_start: usize = 0
+    mut name_len: usize = 0
+    if !scan_word(t, cur, d, &mut name_start, &mut name_len) { return false }
+    let name = t.bytes[name_start..(name_start + name_len)]
+    mut opcode: u8 = 0
+    let is_cmp = string_eq(name, "icmp") || string_eq(name, "fcmp")
+    if is_cmp {
+        if !expect(t, cur, d, " ") { return false }
+        mut pred_start: usize = 0
+        mut pred_len: usize = 0
+        if !scan_word(t, cur, d, &mut pred_start, &mut pred_len) { return false }
+        let pred = t.bytes[pred_start..(pred_start + pred_len)]
+        let found = opcode_from_predicate(string_eq(name, "fcmp"), pred)
+        if found == ir.no_index_value() {
+            return fail(t, cur.line, cur.column, d, "unknown comparison predicate")
+        }
+        opcode = found as u8
+    } else {
+        let found = opcode_from_name(name)
+        if found == ir.no_index_value() {
+            return fail(t, cur.line, cur.column, d, "unknown instruction opcode")
+        }
+        opcode = found as u8
+    }
+
+    mut type_idx: u32 = 0
+    let run_start = ops.len as u32
+
+    if opcode == ir.iconst_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut value: i64 = 0
+        if !scan_signed(t, cur, d, &mut value) { return false }
+        if !append_payload(ops, value) { return oom(t, cur.line, cur.column, d) }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.fconst_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut bits: u64 = 0
+        if !scan_hex64(t, cur, d, &mut bits) { return false }
+        if !append_payload(ops, bits as i64) { return oom(t, cur.line, cur.column, d) }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.br_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut target: u32 = 0
+        if !parse_block_ref(t, cur, d, &mut target) { return false }
+        if !append_u32(ops, target) { return oom(t, cur.line, cur.column, d) }
+    } else if opcode == ir.cond_br_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut cond: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut cond) { return false }
+        if !append_u32(ops, cond) { return oom(t, cur.line, cur.column, d) }
+        if !expect(t, cur, d, ", ") { return false }
+        mut t1: u32 = 0
+        if !parse_block_ref(t, cur, d, &mut t1) { return false }
+        if !append_u32(ops, t1) { return oom(t, cur.line, cur.column, d) }
+        if !expect(t, cur, d, ", ") { return false }
+        mut t2: u32 = 0
+        if !parse_block_ref(t, cur, d, &mut t2) { return false }
+        if !append_u32(ops, t2) { return oom(t, cur.line, cur.column, d) }
+    } else if opcode == ir.table_switch_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut scrutinee: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut scrutinee) { return false }
+        if !append_u32(ops, scrutinee) { return oom(t, cur.line, cur.column, d) }
+        if !expect(t, cur, d, ", ") { return false }
+        mut first: i64 = 0
+        if !scan_signed(t, cur, d, &mut first) { return false }
+        if !append_payload(ops, first) { return oom(t, cur.line, cur.column, d) }
+        if !expect(t, cur, d, ", [") { return false }
+        mut targets = list.new[u32]()
+        if !consume(t, cur, "]") {
+            while true {
+                mut target: u32 = 0
+                if !parse_block_ref(t, cur, d, &mut target) { return false }
+                if !append_u32(&mut targets, target) { return oom(t, cur.line, cur.column, d) }
+                if consume(t, cur, "]") { break }
+                if !expect(t, cur, d, ", ") { return false }
+            }
+        }
+        let target_count = targets.len as u32
+        if target_count == 0 {
+            return fail(t, cur.line, cur.column, d, "table_switch must contain at least one target")
+        }
+        if target_count > 65531 {
+            return fail(t, cur.line, cur.column, d, "too many table_switch targets")
+        }
+        // The pool layout is [scrutinee, lo, hi, count, targets...].
+        if !append_u32(ops, target_count) { return oom(t, cur.line, cur.column, d) }
+        mut ti: u32 = 0
+        while ti < target_count {
+            if !append_u32(ops, list.read_at[u32](targets.data, ti as usize)) { return oom(t, cur.line, cur.column, d) }
+            ti += 1 as u32
+        }
+    } else if opcode == ir.ret_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut value: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut value) { return false }
+        if !append_u32(ops, value) { return oom(t, cur.line, cur.column, d) }
+    } else if opcode == ir.ret_void_opcode() || opcode == ir.trap_opcode() {
+        // No operands.
+    } else if opcode == ir.call_opcode() || opcode == ir.call_ptr_opcode() || opcode == ir.extern_call_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        if opcode == ir.call_opcode() {
+            mut callee: u32 = 0
+            if !parse_function_ref(t, cur, d, &mut callee) { return false }
+            if !append_u32(ops, callee) { return oom(t, cur.line, cur.column, d) }
+        } else if opcode == ir.call_ptr_opcode() {
+            mut callee: u32 = 0
+            if !parse_value_ref(t, cur, d, &mut callee) { return false }
+            if !append_u32(ops, callee) { return oom(t, cur.line, cur.column, d) }
+        } else {
+            let line = cur.line
+            let column = cur.column
+            mut ext_start: usize = 0
+            mut ext_len: usize = 0
+            if !scan_symbol(t, cur, d, &mut ext_start, &mut ext_len) { return false }
+            let ext_name = t.bytes[ext_start..(ext_start + ext_len)]
+            let ext_index = find_extern(&mod.*, ext_name)
+            if ext_index == ir.no_index_value() {
+                return fail_at(d, diag_verification, line, column, "call refers to undeclared extern")
+            }
+            if !append_u32(ops, ext_index) { return oom(t, cur.line, cur.column, d) }
+        }
+        if !expect(t, cur, d, "(") { return false }
+        if !consume(t, cur, ")") {
+            while true {
+                mut arg: u32 = 0
+                if !parse_value_ref(t, cur, d, &mut arg) { return false }
+                if !append_u32(ops, arg) { return oom(t, cur.line, cur.column, d) }
+                if consume(t, cur, ")") { break }
+                if !expect(t, cur, d, ", ") { return false }
+            }
+        }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.alloca_opcode() {
+        if !starts_with(t, &cur.*, " : ") {
+            if !expect(t, cur, d, " ") { return false }
+            mut size: u64 = 0
+            if !scan_unsigned(t, cur, d, 4294967295, &mut size) { return false }
+            if !append_u32(ops, size as u32) { return oom(t, cur.line, cur.column, d) }
+        }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.load_opcode() || opcode == ir.malloc_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut value: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut value) { return false }
+        if !append_u32(ops, value) { return oom(t, cur.line, cur.column, d) }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.store_opcode() || opcode == ir.ptr_add_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut lhs: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut lhs) { return false }
+        if !append_u32(ops, lhs) { return oom(t, cur.line, cur.column, d) }
+        if !expect(t, cur, d, ", ") { return false }
+        mut rhs: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut rhs) { return false }
+        if !append_u32(ops, rhs) { return oom(t, cur.line, cur.column, d) }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.global_addr_opcode() {
+        if !expect(t, cur, d, " @") { return false }
+        let line = cur.line
+        let column = cur.column
+        mut g_start: usize = 0
+        mut g_len: usize = 0
+        if !scan_symbol(t, cur, d, &mut g_start, &mut g_len) { return false }
+        let g_name = t.bytes[g_start..(g_start + g_len)]
+        let global = find_global(&mod.*, g_name)
+        if global == ir.no_index_value() {
+            return fail_at(d, diag_verification, line, column, "unknown global")
+        }
+        if !append_u32(ops, global) { return oom(t, cur.line, cur.column, d) }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.func_addr_opcode() {
+        if !expect(t, cur, d, " ") { return false }
+        mut callee: u32 = 0
+        if !parse_function_ref(t, cur, d, &mut callee) { return false }
+        if !append_u32(ops, callee) { return oom(t, cur.line, cur.column, d) }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else if opcode == ir.phi_opcode() {
+        if !expect(t, cur, d, " [ ") { return false }
+        mut value: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut value) { return false }
+        if !append_u32(ops, value) { return oom(t, cur.line, cur.column, d) }
+        if !expect(t, cur, d, ", ") { return false }
+        mut block: u32 = 0
+        if !parse_block_ref(t, cur, d, &mut block) { return false }
+        if !append_u32(ops, block) { return oom(t, cur.line, cur.column, d) }
+        if !expect(t, cur, d, " ]") { return false }
+        while consume(t, cur, ", [ ") {
+            mut v2: u32 = 0
+            if !parse_value_ref(t, cur, d, &mut v2) { return false }
+            if !append_u32(ops, v2) { return oom(t, cur.line, cur.column, d) }
+            if !expect(t, cur, d, ", ") { return false }
+            mut b2: u32 = 0
+            if !parse_block_ref(t, cur, d, &mut b2) { return false }
+            if !append_u32(ops, b2) { return oom(t, cur.line, cur.column, d) }
+            if !expect(t, cur, d, " ]") { return false }
+        }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    } else {
+        // Binops, comparisons, loads of one or two value operands, and the
+        // ten unary conversions.
+        if !expect(t, cur, d, " ") { return false }
+        mut lhs: u32 = 0
+        if !parse_value_ref(t, cur, d, &mut lhs) { return false }
+        if !append_u32(ops, lhs) { return oom(t, cur.line, cur.column, d) }
+        if consume(t, cur, ", ") {
+            mut rhs: u32 = 0
+            if !parse_value_ref(t, cur, d, &mut rhs) { return false }
+            if !append_u32(ops, rhs) { return oom(t, cur.line, cur.column, d) }
+        }
+        if !parse_type_suffix(t, cur, d, &mut type_idx) { return false }
+    }
+
+    if !validate_type_index_for_instruction(t, cur, mod, opcode, type_idx, d) { return false }
+    let ops_len_now = ops.len as u32
+    if !record_instruction(t, cur, staged, blk_first, blk_len, insts, opcode, type_idx, run_start, ops_len_now, result, has_result, d) { return false }
+    return expect_newline(t, cur, d)
+}
+
+// Appends one u32 operand to the staged pool.
+fn append_u32(ops: &mut list.List[u32], value: u32) -> bool {
+    let r = { list.append(ops, value) }
+    return match r { Ok(_) => true, Err(_) => false }
+}
+
+// Appends a 64-bit payload as the compact { lo, hi } operand pair.
+fn append_payload(ops: &mut list.List[u32], value: i64) -> bool {
+    let bits: u64 = value as u64
+    let lo: u32 = (bits & 4294967295) as u32
+    let hi: u32 = (bits / 4294967296) as u32
+    let a = { list.append(ops, lo) }
+    match a { Ok(_) => {}, Err(_) => { return false } }
+    let b = { list.append(ops, hi) }
+    return match b { Ok(_) => true, Err(_) => false }
+}
+
+// Anchors the block by the instruction's explicit result slot and stages the
+// instruction (seed recordInstruction).
+fn record_instruction(t: Text, cur: &mut Cursor, staged: &mut StagedFunction, blk_first: &mut list.List[u32], blk_len: &mut list.List[u32], insts: &mut list.List[u32], opcode: u8, type_idx: u32, ops_start: u32, ops_len_now: u32, result: u64, has_result: bool, d: &mut Diagnostic) -> bool {
+    if ir.produces_value(opcode) {
+        if !has_result {
+            return fail(t, cur.line, cur.column, d, "instruction requires an explicit SSA result")
+        }
+        let offset = staged.param_count as u64 + staged.current_block_insts as u64
+        let anchored = list.read_at[u32](blk_first.data, staged.current_block as usize)
+        if anchored != ir.no_index_value() {
+            let expected = staged.param_count as u64 + anchored as u64 + staged.current_block_insts as u64
+            if result != expected {
+                return fail(t, cur.line, cur.column, d, "incorrect result slot for instruction")
+            }
+        } else {
+            if result < offset || result - offset > 4294967295 {
+                return fail(t, cur.line, cur.column, d, "result slot cannot anchor this block")
+            }
+            list.write_at[u32](blk_first.data, staged.current_block as usize, (result - offset) as u32)
+        }
+    } else if has_result {
+        return fail(t, cur.line, cur.column, d, "instruction does not produce an SSA result")
+    }
+    let run_len = ops_len_now - ops_start
+    let a = { list.append(insts, opcode as u32) }
+    match a { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+    let b = { list.append(insts, type_idx) }
+    match b { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+    let c = { list.append(insts, ops_start) }
+    match c { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+    let e = { list.append(insts, run_len) }
+    match e { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+    let count = list.read_at[u32](blk_len.data, staged.current_block as usize)
+    list.write_at[u32](blk_len.data, staged.current_block as usize, count + 1)
+    staged.current_block_insts += 1 as usize
+    return true
+}
+
+// Anchored blocks take their computed first_inst, empty blocks take 0, and
+// the rest fill the gaps first-fit (seed materializeFunction).
+fn materialize_function(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, blk_first: list.List[u32], blk_len: list.List[u32], blk_istart: list.List[u32], insts: list.List[u32], ops: list.List[u32], block_count: u32, func_index: u32, d: &mut Diagnostic) -> bool {
+    let blocks = block_count as usize
+    let assignments = mem.alloc(blocks * (@sizeOf(u32) as usize))
+    if assignments == 0 && blocks != 0 { return oom(t, cur.line, cur.column, d) }
+    let lengths = mem.alloc(blocks * (@sizeOf(u32) as usize))
+    if lengths == 0 && blocks != 0 { return oom(t, cur.line, cur.column, d) }
+    mut anchored_end: usize = 0
+    mut unanchored_size: usize = 0
+    mut unanchored_count: usize = 0
+    mut b: u32 = 0
+    while b as usize < blocks {
+        let first = list.read_at[u32](blk_first.data, b as usize)
+        let len = list.read_at[u32](blk_len.data, b as usize)
+        list.write_at[u32](lengths, b as usize, len)
+        if first != ir.no_index_value() {
+            list.write_at[u32](assignments, b as usize, first)
+            let end = first as usize + len as usize
+            if end > anchored_end { anchored_end = end }
+        } else if len == 0 {
+            list.write_at[u32](assignments, b as usize, 0)
+        } else {
+            unanchored_size += len as usize
+            unanchored_count += 1 as usize
+            list.write_at[u32](assignments, b as usize, ir.no_index_value())
+        }
+        b += 1 as u32
+    }
+    let capacity = anchored_end + unanchored_size
+    let owners = mem.alloc(capacity * (@sizeOf(u32) as usize))
+    if owners == 0 && capacity != 0 { return oom(t, cur.line, cur.column, d) }
+    mut p: usize = 0
+    while p < capacity {
+        list.write_at[u32](owners, p, ir.no_index_value())
+        p += 1 as usize
+    }
+    b = 0
+    while b as usize < blocks {
+        let first = list.read_at[u32](assignments, b as usize)
+        if first == ir.no_index_value() {
+            b += 1 as u32
+            continue
+        }
+        let len = list.read_at[u32](lengths, b as usize)
+        mut offset: u32 = 0
+        while offset < len {
+            let slot = first as usize + offset as usize
+            let owner = list.read_at[u32](owners, slot)
+            if owner != ir.no_index_value() {
+                return fail(t, cur.line, cur.column, d, "blocks overlap at an instruction index")
+            }
+            list.write_at[u32](owners, slot, b)
+            offset += 1 as u32
+        }
+        b += 1 as u32
+    }
+    mut remaining = unanchored_count
+    while remaining > 0 {
+        mut placed = false
+        mut cursor: usize = 0
+        while cursor < capacity && !placed {
+            while cursor < capacity && list.read_at[u32](owners, cursor) != ir.no_index_value() { cursor += 1 as usize }
+            let run_start = cursor
+            while cursor < capacity && list.read_at[u32](owners, cursor) == ir.no_index_value() { cursor += 1 as usize }
+            let run_len = cursor - run_start
+            if run_len == 0 { continue }
+            mut selected: u32 = ir.no_index_value()
+            b = 0
+            while b as usize < blocks {
+                let assigned = list.read_at[u32](assignments, b as usize)
+                let len = list.read_at[u32](lengths, b as usize)
+                if assigned == ir.no_index_value() && len as usize == run_len { selected = b; break }
+                b += 1 as u32
+            }
+            if selected == ir.no_index_value() {
+                b = 0
+                while b as usize < blocks {
+                    let assigned = list.read_at[u32](assignments, b as usize)
+                    let len = list.read_at[u32](lengths, b as usize)
+                    if assigned == ir.no_index_value() && len as usize <= run_len { selected = b; break }
+                    b += 1 as u32
+                }
+            }
+            if selected != ir.no_index_value() {
+                let len = list.read_at[u32](lengths, selected as usize)
+                list.write_at[u32](assignments, selected as usize, run_start as u32)
+                mut offset: u32 = 0
+                while offset < len {
+                    list.write_at[u32](owners, run_start + offset as usize, selected)
+                    offset += 1 as u32
+                }
+                remaining -= 1 as usize
+                placed = true
+            }
+        }
+        if !placed {
+            return fail(t, cur.line, cur.column, d, "cannot reconstruct non-contiguous basic block layout")
+        }
+    }
+    mut physical_len: usize = 0
+    b = 0
+    while b as usize < blocks {
+        let first = list.read_at[u32](assignments, b as usize)
+        let len = list.read_at[u32](lengths, b as usize)
+        let end = first as usize + len as usize
+        if end > physical_len { physical_len = end }
+        b += 1 as u32
+    }
+    if physical_len > 4294967295 {
+        return fail(t, cur.line, cur.column, d, "function has too many instructions")
+    }
+    p = 0
+    while p < physical_len {
+        if list.read_at[u32](owners, p) == ir.no_index_value() {
+            return fail(t, cur.line, cur.column, d, "instruction index is not owned by any basic block")
+        }
+        p += 1 as usize
+    }
+
+    // Rebuild: blocks in declaration order, instructions in physical order.
+    let funcs = { ir.funcs_of(&mod.*) }
+    let func = list.read_at[ir.Function](funcs.data, func_index as usize)
+    mut blocks_view = list.new[ir.Block]()
+    b = 0
+    while b as usize < blocks {
+        let record = ir.Block{
+            .first_inst = list.read_at[u32](assignments, b as usize),
+            .inst_count = list.read_at[u32](lengths, b as usize),
+        }
+        let r = { list.append(&mut blocks_view, record) }
+        match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+        b += 1 as u32
+    }
+    mut insts_view = list.new[ir.Instruction]()
+    mut ops_view = list.new[u32]()
+    p = 0
+    while p < physical_len {
+        let owner = list.read_at[u32](owners, p)
+        let first = list.read_at[u32](assignments, owner as usize)
+        let offset = p - first as usize
+        let record_index = (list.read_at[u32](blk_istart.data, owner as usize) as usize + offset) * 4
+        let opcode = list.read_at[u32](insts.data, record_index) as u8
+        let type_idx = list.read_at[u32](insts.data, record_index + 1 as usize)
+        let ops_start = list.read_at[u32](insts.data, record_index + 2 as usize)
+        let ops_len = list.read_at[u32](insts.data, record_index + 3 as usize)
+        let ops_base = ops.data + ops_start as usize * (@sizeOf(u32) as usize)
+        let real_start = ops_view.len as u32
+        mut k: u32 = 0
+        while k < ops_len {
+            let v = list.read_at[u32](ops_base, k as usize)
+            let r = { list.append(&mut ops_view, v) }
+            match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            k += 1 as u32
+        }
+        let inst = ir.Instruction{
+            .opcode = opcode,
+            .type_idx = type_idx,
+            .ops_start = real_start,
+            .ops_len = ops_len,
+        }
+        let r = { list.append(&mut insts_view, inst) }
+        match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+        p += 1 as usize
+    }
+    // Store the rebuilt lists back into the function record.
+    mut updated = func
+    updated.blocks_data = blocks_view.data
+    updated.blocks_len = blocks_view.len
+    updated.blocks_capacity = blocks_view.capacity
+    updated.insts_data = insts_view.data
+    updated.insts_len = insts_view.len
+    updated.insts_capacity = insts_view.capacity
+    updated.ops_data = ops_view.data
+    updated.ops_len = ops_view.len
+    updated.ops_capacity = ops_view.capacity
+    list.write_at[ir.Function](funcs.data, func_index as usize, updated)
+    { ir.set_funcs(mod, funcs) }
+    return true
+}
+
+// Value-operand ranges and block-reference ranges (seed validateFunctionBody).
+fn validate_function_body(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, func_index: u32, d: &mut Diagnostic) -> bool {
+    let funcs = { ir.funcs_of(&mod.*) }
+    let func = list.read_at[ir.Function](funcs.data, func_index as usize)
+    let slot_count = func.param_count as u64 + func.insts_len as u64
+    if slot_count > 4294967295 {
+        return fail_verification(t, cur.line, cur.column, d, "function has too many SSA slots")
+    }
+    let blocks_len = func.blocks_len
+    mut s: usize = 0
+    while s < func.insts_len as usize {
+        let inst = list.read_at[ir.Instruction](func.insts_data, s)
+        let ops_base = func.ops_data + inst.ops_start as usize * (@sizeOf(u32) as usize)
+        let ops_len = inst.ops_len as u32
+        mut o: u32 = 0
+        while o < ops_len {
+            if ir.is_value_operand(inst.opcode, o) {
+                let operand = list.read_at[u32](ops_base, o as usize)
+                if operand as u64 >= slot_count {
+                    return fail_verification(t, cur.line, cur.column, d, "use of out-of-range slot")
+                }
+            }
+            o += 1 as u32
+        }
+        if inst.opcode == ir.br_opcode() {
+            let target = list.read_at[u32](ops_base, 0)
+            if !validate_block_ref(t, cur, d, blocks_len, target) { return false }
+        } else if inst.opcode == ir.cond_br_opcode() {
+            let t1 = list.read_at[u32](ops_base, 1)
+            if !validate_block_ref(t, cur, d, blocks_len, t1) { return false }
+            let t2 = list.read_at[u32](ops_base, 2)
+            if !validate_block_ref(t, cur, d, blocks_len, t2) { return false }
+        } else if inst.opcode == ir.table_switch_opcode() {
+            let ops_len_u32 = ops_len
+            mut i: u32 = 4
+            while i < ops_len_u32 {
+                let target = list.read_at[u32](ops_base, i as usize)
+                if !validate_block_ref(t, cur, d, blocks_len, target) { return false }
+                i += 1 as u32
+            }
+        } else if inst.opcode == ir.phi_opcode() {
+            let ops_len_u32 = ops_len
+            mut i: u32 = 1
+            while i < ops_len_u32 {
+                let block = list.read_at[u32](ops_base, i as usize)
+                if !validate_block_ref(t, cur, d, blocks_len, block) { return false }
+                i += 2 as u32
+            }
+        }
+        s += 1 as usize
+    }
+    return true
+}
+
+// call/func_addr targets must name declared functions.
+fn validate_function_references(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, d: &mut Diagnostic) -> bool {
+    let function_count = mod.funcs_len
+    let funcs = { ir.funcs_of(&mod.*) }
+    mut f: usize = 0
+    while f < funcs.len {
+        let func = list.read_at[ir.Function](funcs.data, f)
+        mut s: usize = 0
+        while s < func.insts_len as usize {
+            let inst = list.read_at[ir.Instruction](func.insts_data, s)
+            if inst.opcode == ir.call_opcode() || inst.opcode == ir.func_addr_opcode() {
+                let ops_base = func.ops_data + inst.ops_start as usize * (@sizeOf(u32) as usize)
+                let callee = list.read_at[u32](ops_base, 0)
+                if callee as usize >= function_count {
+                    return fail_verification(t, cur.line, cur.column, d, "call refers to out-of-range function")
+                }
+            }
+            s += 1 as usize
+        }
+        f += 1 as usize
+    }
+    return true
+}
+
+fn validate_fn_array_references(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, d: &mut Diagnostic) -> bool {
+    let function_count = mod.funcs_len
+    let globals = { ir.globals_of(&mod.*) }
+    let entries = { ir.entries_of(&mod.*) }
+    mut i: usize = 0
+    while i < globals.len {
+        let global = list.read_at[ir.Global](globals.data, i)
+        if global.kind == ir.global_kind_fn_array() {
+            mut j: usize = 0
+            while j < global.entries_len as usize {
+                let entry = list.read_at[u32](entries.data, global.entries_start as usize + j)
+                if entry as usize >= function_count {
+                    return fail_verification(t, cur.line, cur.column, d, "fn_array global refers to out-of-range function")
+                }
+                j += 1 as usize
+            }
+        }
+        i += 1 as usize
+    }
+    return true
+}
+
+// The module verifier's first report becomes the parse diagnostic.
+fn run_verifier(mod: &mut ir.IrModule, d: &mut Diagnostic) -> bool {
+    mut reports = list.new[verify.Report]()
+    mut messages = list.new[u8]()
+    let clean = { verify.verify_all(&mod.*, &mut reports, &mut messages) }
+    if clean { return true }
+    if reports.len == 0 {
+        { d.kind = diag_verification }
+        { d.line = 0 }
+        { d.column = 0 }
+        { d.msg_len = 0 }
+        let _ = diag_store_text(d, "verifier failed without reports")
+        return false
+    }
+    let report = list.read_at[verify.Report](reports.data, 0)
+    let name = { verify.function_name(&mod.*, report) }
+    let message = { verify.report_message(&messages, report) }
+    { d.kind = diag_verification }
+    { d.line = 0 }
+    { d.column = 0 }
+    { d.msg_len = 0 }
+    let _ = diag_store_text(d, "function ")
+    let _ = diag_store_text(d, name)
+    let _ = diag_store_text(d, ":")
+    let _ = diag_store_text(d, message)
+    return false
+}
+
+fn validate_type_index_for_instruction(t: Text, cur: &mut Cursor, mod: &mut ir.IrModule, opcode: u8, type_idx: u32, d: &mut Diagnostic) -> bool {
+    if opcode == ir.br_opcode() || opcode == ir.cond_br_opcode() || opcode == ir.table_switch_opcode() || opcode == ir.ret_opcode() || opcode == ir.ret_void_opcode() || opcode == ir.trap_opcode() {
+        return true
+    }
+    return validate_type_ref(t, cur, mod, type_idx, d)
+}
+
+fn validate_block_ref(t: Text, cur: &mut Cursor, d: &mut Diagnostic, blocks_len: usize, block: u32) -> bool {
+    if block as usize >= blocks_len {
+        return fail_verification(t, cur.line, cur.column, d, "block reference is out of range")
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Reference and literal scanners
+// ---------------------------------------------------------------------------
+
+fn parse_type_suffix(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u32) -> bool {
+    if !expect(t, cur, d, " : ") { return false }
+    return parse_type_ref(t, cur, d, out)
+}
+
+fn parse_type_ref(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u32) -> bool {
+    if !expect(t, cur, d, "%t") { return false }
+    mut value: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut value) { return false }
+    out.* = value as u32
+    return true
+}
+
+fn parse_value_ref(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u32) -> bool {
+    if !expect(t, cur, d, "%") { return false }
+    mut value: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut value) { return false }
+    out.* = value as u32
+    return true
+}
+
+fn parse_value_ref_into(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u64) -> bool {
+    if !expect(t, cur, d, "%") { return false }
+    return scan_unsigned(t, cur, d, 4294967295, out)
+}
+
+fn parse_block_ref(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u32) -> bool {
+    if !expect(t, cur, d, "bb") { return false }
+    mut value: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut value) { return false }
+    out.* = value as u32
+    return true
+}
+
+fn parse_function_ref(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u32) -> bool {
+    if !expect(t, cur, d, "@fn") { return false }
+    mut value: u64 = 0
+    if !scan_unsigned(t, cur, d, 4294967295, &mut value) { return false }
+    out.* = value as u32
+    return true
+}
+
+// Decodes a canonical string literal body into out (the closing quote is
+// consumed).
+fn parse_string_literal(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut list.List[u8]) -> bool {
+    if !expect(t, cur, d, "\"") { return false }
+    while !at_end(t, &cur.*) {
+        let byte = peek(t, &cur.*)
+        if byte == '"' {
+            advance(t, cur)
+            return true
+        }
+        if byte == '\n' || byte == '\r' {
+            return fail(t, cur.line, cur.column, d, "unterminated string literal")
+        }
+        if byte == '\\' {
+            advance(t, cur)
+            if at_end(t, &cur.*) {
+                return fail(t, cur.line, cur.column, d, "unterminated string escape")
+            }
+            let escaped = peek(t, &cur.*)
+            advance(t, cur)
+            if escaped == '"' {
+                let r = { list.append(out, '"') }
+                match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            } else if escaped == '\\' {
+                let r = { list.append(out, '\\') }
+                match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            } else if escaped == 'n' {
+                let r = { list.append(out, '\n') }
+                match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            } else if escaped == 'r' {
+                let r = { list.append(out, '\r') }
+                match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            } else if escaped == 't' {
+                let r = { list.append(out, '\t') }
+                match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            } else if escaped == '0' {
+                let r = { list.append(out, 0 as u8) }
+                match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            } else if escaped == 'x' {
+                mut high: u8 = 0
+                if !scan_hex_digit(t, cur, d, &mut high) { return false }
+                mut low: u8 = 0
+                if !scan_hex_digit(t, cur, d, &mut low) { return false }
+                let r = { list.append(out, high * 16 + low) }
+                match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            } else {
+                return fail(t, cur.line, cur.column, d, "unknown string escape")
+            }
+        } else {
+            if byte < 0x20 || byte > 0x7e {
+                return fail(t, cur.line, cur.column, d, "string bytes must be printable ASCII or escaped")
+            }
+            let r = { list.append(out, byte) }
+            match r { Ok(_) => {}, Err(_) => { return oom(t, cur.line, cur.column, d) } }
+            advance(t, cur)
+        }
+    }
+    return fail(t, cur.line, cur.column, d, "unterminated string literal")
+}
+
+// Exactly 16 lowercase hex digits after 0x.
+fn scan_hex64(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u64) -> bool {
+    if !expect(t, cur, d, "0x") { return false }
+    mut value: u64 = 0
+    mut i: usize = 0
+    while i < 16 {
+        mut digit: u8 = 0
+        if !scan_hex_digit(t, cur, d, &mut digit) { return false }
+        value = value * 16 + digit as u64
+        i += 1 as usize
+    }
+    if !at_end(t, &cur.*) && is_hex(peek(t, &cur.*)) {
+        return fail(t, cur.line, cur.column, d, "fconst requires exactly 16 hexadecimal digits")
+    }
+    out.* = value
+    return true
+}
+
+fn scan_hex_digit(t: Text, cur: &mut Cursor, d: &mut Diagnostic, out: &mut u8) -> bool {
+    if at_end(t, &cur.*) {
+        return fail(t, cur.line, cur.column, d, "expected a lowercase hexadecimal digit")
+    }
+    let byte = peek(t, &cur.*)
+    mut value: u8 = 0
+    if byte >= '0' && byte <= '9' {
+        value = byte - '0'
+    } else if byte >= 'a' && byte <= 'f' {
+        value = byte - 'a' + 10
+    } else {
+        return fail(t, cur.line, cur.column, d, "expected a lowercase hexadecimal digit")
+    }
+    advance(t, cur)
+    out.* = value
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Opcode tables (docs/wfr_abi.md §8 order)
+// ---------------------------------------------------------------------------
+
+fn opcode_from_name(name: []u8) -> u32 {
+    if string_eq(name, "iconst") { return ir.iconst_opcode() as u32 }
+    if string_eq(name, "fconst") { return ir.fconst_opcode() as u32 }
+    if string_eq(name, "add") { return ir.add_opcode() as u32 }
+    if string_eq(name, "sub") { return ir.sub_opcode() as u32 }
+    if string_eq(name, "mul") { return ir.mul_opcode() as u32 }
+    if string_eq(name, "sdiv") { return ir.sdiv_opcode() as u32 }
+    if string_eq(name, "udiv") { return ir.udiv_opcode() as u32 }
+    if string_eq(name, "srem") { return ir.srem_opcode() as u32 }
+    if string_eq(name, "urem") { return ir.urem_opcode() as u32 }
+    if string_eq(name, "and") { return ir.and_opcode() as u32 }
+    if string_eq(name, "or") { return ir.or_opcode() as u32 }
+    if string_eq(name, "xor") { return ir.xor_opcode() as u32 }
+    if string_eq(name, "shl") { return ir.shl_opcode() as u32 }
+    if string_eq(name, "shr") { return ir.shr_opcode() as u32 }
+    if string_eq(name, "fadd") { return ir.fadd_opcode() as u32 }
+    if string_eq(name, "fsub") { return ir.fsub_opcode() as u32 }
+    if string_eq(name, "fmul") { return ir.fmul_opcode() as u32 }
+    if string_eq(name, "fdiv") { return ir.fdiv_opcode() as u32 }
+    if string_eq(name, "br") { return ir.br_opcode() as u32 }
+    if string_eq(name, "cond_br") { return ir.cond_br_opcode() as u32 }
+    if string_eq(name, "table_switch") { return ir.table_switch_opcode() as u32 }
+    if string_eq(name, "ret") { return ir.ret_opcode() as u32 }
+    if string_eq(name, "ret_void") { return ir.ret_void_opcode() as u32 }
+    if string_eq(name, "trap") { return ir.trap_opcode() as u32 }
+    if string_eq(name, "call") { return ir.call_opcode() as u32 }
+    if string_eq(name, "call_ptr") { return ir.call_ptr_opcode() as u32 }
+    if string_eq(name, "extern_call") { return ir.extern_call_opcode() as u32 }
+    if string_eq(name, "alloca") { return ir.alloca_opcode() as u32 }
+    if string_eq(name, "load") { return ir.load_opcode() as u32 }
+    if string_eq(name, "store") { return ir.store_opcode() as u32 }
+    if string_eq(name, "ptr_add") { return ir.ptr_add_opcode() as u32 }
+    if string_eq(name, "malloc") { return ir.malloc_opcode() as u32 }
+    if string_eq(name, "global_addr") { return ir.global_addr_opcode() as u32 }
+    if string_eq(name, "func_addr") { return ir.func_addr_opcode() as u32 }
+    if string_eq(name, "sext") { return ir.sext_opcode() as u32 }
+    if string_eq(name, "zext") { return ir.zext_opcode() as u32 }
+    if string_eq(name, "trunc") { return ir.trunc_opcode() as u32 }
+    if string_eq(name, "fptosi") { return ir.fptosi_opcode() as u32 }
+    if string_eq(name, "sitofp") { return ir.sitofp_opcode() as u32 }
+    if string_eq(name, "fptrunc") { return ir.fptrunc_opcode() as u32 }
+    if string_eq(name, "fpext") { return ir.fpext_opcode() as u32 }
+    if string_eq(name, "inttoptr") { return ir.inttoptr_opcode() as u32 }
+    if string_eq(name, "ptrtoint") { return ir.ptrtoint_opcode() as u32 }
+    if string_eq(name, "bitcast") { return ir.bitcast_opcode() as u32 }
+    if string_eq(name, "phi") { return ir.phi_opcode() as u32 }
+    return ir.no_index_value()
+}
+
+fn opcode_from_predicate(is_float: bool, predicate: []u8) -> u32 {
+    if is_float {
+        if string_eq(predicate, "oeq") { return ir.fcmp_oeq_opcode() as u32 }
+        if string_eq(predicate, "one") { return ir.fcmp_one_opcode() as u32 }
+        if string_eq(predicate, "olt") { return ir.fcmp_olt_opcode() as u32 }
+        if string_eq(predicate, "ole") { return ir.fcmp_ole_opcode() as u32 }
+        if string_eq(predicate, "ogt") { return ir.fcmp_ogt_opcode() as u32 }
+        if string_eq(predicate, "oge") { return ir.fcmp_oge_opcode() as u32 }
+        return ir.no_index_value()
+    }
+    if string_eq(predicate, "eq") { return ir.icmp_eq_opcode() as u32 }
+    if string_eq(predicate, "ne") { return ir.icmp_ne_opcode() as u32 }
+    if string_eq(predicate, "slt") { return ir.icmp_slt_opcode() as u32 }
+    if string_eq(predicate, "sle") { return ir.icmp_sle_opcode() as u32 }
+    if string_eq(predicate, "sgt") { return ir.icmp_sgt_opcode() as u32 }
+    if string_eq(predicate, "sge") { return ir.icmp_sge_opcode() as u32 }
+    if string_eq(predicate, "ult") { return ir.icmp_ult_opcode() as u32 }
+    if string_eq(predicate, "ule") { return ir.icmp_ule_opcode() as u32 }
+    if string_eq(predicate, "ugt") { return ir.icmp_ugt_opcode() as u32 }
+    if string_eq(predicate, "uge") { return ir.icmp_uge_opcode() as u32 }
+    return ir.no_index_value()
+}
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// Parses text into a fresh module; the diagnostic's kind/line/column travel
+// through out-params (record fields are flat scalars).
+fn parse_for_test(text: String, mod: &mut ir.IrModule, kind: &mut u8, line: &mut usize, column: &mut usize) -> bool {
+    mut d = Diagnostic{
+        .kind = 0,
+        .line = 0,
+        .column = 0,
+        .msg_data = 0,
+        .msg_len = 0,
+        .msg_capacity = 0,
+    }
+    let ok = parse_module(mod, text, &mut d)
+    kind.* = d.kind
+    line.* = d.line
+    column.* = d.column
+    return ok
+}
+
+test "rejects malformed input with line and column diagnostics" {
+    region work {
+        let cases: [7]String = [
+            "",
+            "wfr_abi 2\ntarget linux_x86_64\n\n",
+            "wfr_abi 1\ntarget plan9\n\n",
+            "wfr_abi 1\ntarget linux_x86_64\n\nfn @main() {\n",
+            "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = i64\n\nfn @main() {\n  .return-type %t0\n  .param-count 0\n  bb0:\n    %1 = iconst 0 : %t0\n    ret %0\n}\n\n",
+            "wfr_abi 1\ntarget linux_x86_64\n\nglobal @s = string \"unterminated\n",
+            "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = i64\n\nfn @main() {\n  .return-type %t0\n  .param-count 0\n  bb0:\n    %0 = fconst 0x0 : %t0\n}\n\n",
+        ]
+        let views: []String = cases[..]
+        mut i: usize = 0
+        while i < views.len as usize {
+            mut mod = ir.new(ir.linux_target())
+            mut kind: u8 = 0
+            mut line: usize = 0
+            mut column: usize = 0
+            { assert(!parse_for_test(views[i], &mut mod, &mut kind, &mut line, &mut column)) }
+            assert(line > 0 as usize)
+            assert(column > 0 as usize)
+            assert(kind == syntax_kind())
+            i += 1 as usize
+        }
+    }
+}
+
+test "reports verification errors separately" {
+    region work {
+        let source = "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = i64\n\nfn @main() {\n  .return-type %t0\n  .param-count 0\n  bb0:\n    %0 = iconst 0 : %t0\n    ret %1\n}\n\n"
+        mut mod = ir.new(ir.linux_target())
+        mut kind: u8 = 0
+        mut line: usize = 0
+        mut column: usize = 0
+        { assert(!parse_for_test(source, &mut mod, &mut kind, &mut line, &mut column)) }
+        assert(kind == verification_kind())
+    }
+}
+
+test "reconstructs and prints the complete documented example" {
+    region work {
+        let source = "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = void\ntype %t1 = i32\n\nfn @main() {\n  .return-type %t1\n  .param-count 0\n  bb0:\n    %0 = iconst 42 : %t1\n    ret %0\n}\n\n"
+        mut mod = ir.new(ir.linux_target())
+        mut kind: u8 = 0
+        mut line: usize = 0
+        mut column: usize = 0
+        { assert(parse_for_test(source, &mut mod, &mut kind, &mut line, &mut column)) }
+        mut out = string_builder.new()
+        { assert(ir.write_module(&mod, &mut out)) }
+        let written = { string_builder.bytes(&out) }
+        assert(string_eq(written, source))
+    }
+}
+
+test "globals intern, print, and resolve" {
+    region work {
+        let source = "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = void\ntype %t1 = i32\ntype %t2 = ptr %t1\n\nglobal @greeting = string \"hi\"\n\nfn @main() {\n  .return-type %t0\n  .param-count 0\n  bb0:\n    %0 = global_addr @greeting : %t2\n}\n\n"
+        mut mod = ir.new(ir.linux_target())
+        mut kind: u8 = 0
+        mut line: usize = 0
+        mut column: usize = 0
+        { assert(parse_for_test(source, &mut mod, &mut kind, &mut line, &mut column)) }
+        assert(mod.globals_len == 1 as usize)
+        let globals = { ir.globals_of(&mod) }
+        let g = list.read_at[ir.Global](globals.data, 0)
+        let stored = { ir.string_bytes(&mod, g.name_start, g.name_len) }
+        assert(string_eq(stored, "greeting"))
+        let found = find_global(&mod, "greeting")
+        assert(found == 0 as u32)
+    }
+}
