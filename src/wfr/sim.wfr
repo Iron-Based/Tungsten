@@ -1,0 +1,1564 @@
+// Simulator for wfr_abi IR (the seed's libs/backend/src/sim.zig): a register/
+// slot machine that executes Tungsten IR directly, mirroring the x86-64
+// frame layout. Every value lives in one 8-byte slot; byte-addressed memory is
+// independent from SSA slots, so stores can never overwrite pointer values.
+// This isolates codegen bugs from object/linker bugs without native code.
+//
+// All state is region-owned: lists are stored as flat descriptors, the IR
+// module is threaded through as a parameter (never stored in the state), and
+// there is no allocator. Errors are sticky status codes named after the seed's
+// error set; the first failure wins and later steps become no-ops.
+
+import ir
+import lib::list
+import lib::mem
+import lib::string_builder
+
+// Status codes, in the seed SimError order after ok.
+let status_ok_value: u8 = 0
+let status_out_of_bounds_slot_value: u8 = 1
+let status_uninitialized_slot_value: u8 = 2
+let status_stack_overflow_value: u8 = 3
+let status_divide_by_zero_value: u8 = 4
+let status_unsupported_opcode_value: u8 = 5
+let status_missing_block_value: u8 = 6
+let status_invalid_branch_target_value: u8 = 7
+let status_instruction_limit_value: u8 = 8
+let status_trap_value: u8 = 9
+let status_external_call_value: u8 = 10
+let status_malloc_unimplemented_value: u8 = 11
+
+fn status_ok() -> u8 { return status_ok_value }
+fn status_out_of_bounds_slot() -> u8 { return status_out_of_bounds_slot_value }
+fn status_uninitialized_slot() -> u8 { return status_uninitialized_slot_value }
+fn status_stack_overflow() -> u8 { return status_stack_overflow_value }
+fn status_divide_by_zero() -> u8 { return status_divide_by_zero_value }
+fn status_unsupported_opcode() -> u8 { return status_unsupported_opcode_value }
+fn status_missing_block() -> u8 { return status_missing_block_value }
+fn status_invalid_branch_target() -> u8 { return status_invalid_branch_target_value }
+fn status_instruction_limit() -> u8 { return status_instruction_limit_value }
+fn status_trap() -> u8 { return status_trap_value }
+fn status_external_call() -> u8 { return status_external_call_value }
+fn status_malloc_unimplemented() -> u8 { return status_malloc_unimplemented_value }
+
+// The seed error names, used by parity records.
+fn status_name(status: u8) -> String {
+    if status == status_ok_value { return "ok" }
+    if status == status_out_of_bounds_slot_value { return "OutOfBoundsSlot" }
+    if status == status_uninitialized_slot_value { return "UninitializedSlot" }
+    if status == status_stack_overflow_value { return "StackOverflow" }
+    if status == status_divide_by_zero_value { return "DivideByZero" }
+    if status == status_unsupported_opcode_value { return "UnsupportedOpcode" }
+    if status == status_missing_block_value { return "MissingBlock" }
+    if status == status_invalid_branch_target_value { return "InvalidBranchTarget" }
+    if status == status_instruction_limit_value { return "InstructionLimitExceeded" }
+    if status == status_trap_value { return "Trap" }
+    if status == status_external_call_value { return "ExternalCallUnimplemented" }
+    if status == status_malloc_unimplemented_value { return "MallocUnimplemented" }
+    return "Unknown"
+}
+
+// PC action after one instruction.
+let pc_advance_value: u8 = 0
+let pc_set_value: u8 = 1
+
+fn pc_advance() -> u8 { return pc_advance_value }
+fn pc_set() -> u8 { return pc_set_value }
+
+let no_type: u32 = 4294967295
+let no_slot: usize = (-1 as i64) as usize
+let half: u64 = 4294967296
+// f16 field layout: sign, 5-bit exponent, 10-bit fraction.
+let f16_sign: u32 = 32768
+let f16_inf: u32 = 31744
+let f16_nan: u32 = 32256
+let f16_exp_unit: u32 = 1024
+let byte_mask_value: u64 = 255
+
+fn no_type_value() -> u32 { return no_type }
+fn no_slot_value() -> usize { return no_slot }
+
+// One saved caller frame.
+struct CallFrame {
+    func: usize,
+    block: usize,
+    prev_block: usize,
+    pc: usize,
+    retval_slot: usize,
+}
+
+// Execution state. List fields are flat descriptors over the ambient region.
+struct Simulator {
+    slots_data: usize,
+    slots_len: usize,
+    slots_capacity: usize,
+    defined_data: usize,
+    defined_len: usize,
+    defined_capacity: usize,
+    memory_data: usize,
+    memory_len: usize,
+    memory_capacity: usize,
+    memory_defined_data: usize,
+    memory_defined_len: usize,
+    memory_defined_capacity: usize,
+    global_addresses_data: usize,
+    global_addresses_len: usize,
+    global_addresses_capacity: usize,
+    block_pcs_data: usize,
+    block_pcs_len: usize,
+    block_pcs_capacity: usize,
+    block_counts_data: usize,
+    block_counts_len: usize,
+    block_counts_capacity: usize,
+    value_types_data: usize,
+    value_types_len: usize,
+    value_types_capacity: usize,
+    call_stack_data: usize,
+    call_stack_len: usize,
+    call_stack_capacity: usize,
+    trace_data: usize,
+    trace_len: usize,
+    trace_capacity: usize,
+    pc: usize,
+    current_func: usize,
+    current_block: usize,
+    prev_block: usize,
+    retval: i64,
+    instructions_executed: u64,
+    instruction_limit: u64,
+    has_instruction_limit: u8,
+    halted: u8,
+    status: u8,
+    trace_enabled: u8,
+}
+
+// One function run's outcome.
+struct RunOutcome {
+    status: u8,
+    retval: i64,
+    instructions: u64,
+    memory_words: usize,
+}
+
+// ---------------------------------------------------------------------------
+// List views
+// ---------------------------------------------------------------------------
+
+fn slots_of(sim: &Simulator) -> list.List[i64] {
+    return list.List[i64]{ .data = sim.slots_data, .len = sim.slots_len, .capacity = sim.slots_capacity }
+}
+
+fn set_slots(sim: &mut Simulator, items: list.List[i64]) {
+    sim.slots_data = items.data
+    sim.slots_len = items.len
+    sim.slots_capacity = items.capacity
+}
+
+fn defined_of(sim: &Simulator) -> list.List[u8] {
+    return list.List[u8]{ .data = sim.defined_data, .len = sim.defined_len, .capacity = sim.defined_capacity }
+}
+
+fn set_defined(sim: &mut Simulator, items: list.List[u8]) {
+    sim.defined_data = items.data
+    sim.defined_len = items.len
+    sim.defined_capacity = items.capacity
+}
+
+fn memory_of(sim: &Simulator) -> list.List[i64] {
+    return list.List[i64]{ .data = sim.memory_data, .len = sim.memory_len, .capacity = sim.memory_capacity }
+}
+
+fn set_memory(sim: &mut Simulator, items: list.List[i64]) {
+    sim.memory_data = items.data
+    sim.memory_len = items.len
+    sim.memory_capacity = items.capacity
+}
+
+fn memory_defined_of(sim: &Simulator) -> list.List[u8] {
+    return list.List[u8]{ .data = sim.memory_defined_data, .len = sim.memory_defined_len, .capacity = sim.memory_defined_capacity }
+}
+
+fn set_memory_defined(sim: &mut Simulator, items: list.List[u8]) {
+    sim.memory_defined_data = items.data
+    sim.memory_defined_len = items.len
+    sim.memory_defined_capacity = items.capacity
+}
+
+fn global_addresses_of(sim: &Simulator) -> list.List[i64] {
+    return list.List[i64]{ .data = sim.global_addresses_data, .len = sim.global_addresses_len, .capacity = sim.global_addresses_capacity }
+}
+
+fn set_global_addresses(sim: &mut Simulator, items: list.List[i64]) {
+    sim.global_addresses_data = items.data
+    sim.global_addresses_len = items.len
+    sim.global_addresses_capacity = items.capacity
+}
+
+fn block_pcs_of(sim: &Simulator) -> list.List[usize] {
+    return list.List[usize]{ .data = sim.block_pcs_data, .len = sim.block_pcs_len, .capacity = sim.block_pcs_capacity }
+}
+
+fn set_block_pcs(sim: &mut Simulator, items: list.List[usize]) {
+    sim.block_pcs_data = items.data
+    sim.block_pcs_len = items.len
+    sim.block_pcs_capacity = items.capacity
+}
+
+fn block_counts_of(sim: &Simulator) -> list.List[u32] {
+    return list.List[u32]{ .data = sim.block_counts_data, .len = sim.block_counts_len, .capacity = sim.block_counts_capacity }
+}
+
+fn set_block_counts(sim: &mut Simulator, items: list.List[u32]) {
+    sim.block_counts_data = items.data
+    sim.block_counts_len = items.len
+    sim.block_counts_capacity = items.capacity
+}
+
+fn value_types_of(sim: &Simulator) -> list.List[u32] {
+    return list.List[u32]{ .data = sim.value_types_data, .len = sim.value_types_len, .capacity = sim.value_types_capacity }
+}
+
+fn set_value_types(sim: &mut Simulator, items: list.List[u32]) {
+    sim.value_types_data = items.data
+    sim.value_types_len = items.len
+    sim.value_types_capacity = items.capacity
+}
+
+fn call_stack_of(sim: &Simulator) -> list.List[CallFrame] {
+    return list.List[CallFrame]{ .data = sim.call_stack_data, .len = sim.call_stack_len, .capacity = sim.call_stack_capacity }
+}
+
+fn set_call_stack(sim: &mut Simulator, items: list.List[CallFrame]) {
+    sim.call_stack_data = items.data
+    sim.call_stack_len = items.len
+    sim.call_stack_capacity = items.capacity
+}
+
+fn trace_of(sim: &Simulator) -> list.List[u8] {
+    return list.List[u8]{ .data = sim.trace_data, .len = sim.trace_len, .capacity = sim.trace_capacity }
+}
+
+fn set_trace_items(sim: &mut Simulator, items: list.List[u8]) {
+    sim.trace_data = items.data
+    sim.trace_len = items.len
+    sim.trace_capacity = items.capacity
+}
+
+// The trace text accumulated so far (empty when tracing is off).
+fn trace_bytes(sim: &Simulator) -> []u8 {
+    return mem.raw_slice[u8](sim.trace_data, sim.trace_len)
+}
+
+fn memory_len(sim: &Simulator) -> usize {
+    return sim.memory_len
+}
+
+fn slots_len(sim: &Simulator) -> usize {
+    return sim.slots_len
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+fn empty_simulator() -> Simulator {
+    return Simulator{
+        .slots_data = 0,
+        .slots_len = 0,
+        .slots_capacity = 0,
+        .defined_data = 0,
+        .defined_len = 0,
+        .defined_capacity = 0,
+        .memory_data = 0,
+        .memory_len = 0,
+        .memory_capacity = 0,
+        .memory_defined_data = 0,
+        .memory_defined_len = 0,
+        .memory_defined_capacity = 0,
+        .global_addresses_data = 0,
+        .global_addresses_len = 0,
+        .global_addresses_capacity = 0,
+        .block_pcs_data = 0,
+        .block_pcs_len = 0,
+        .block_pcs_capacity = 0,
+        .block_counts_data = 0,
+        .block_counts_len = 0,
+        .block_counts_capacity = 0,
+        .value_types_data = 0,
+        .value_types_len = 0,
+        .value_types_capacity = 0,
+        .call_stack_data = 0,
+        .call_stack_len = 0,
+        .call_stack_capacity = 0,
+        .trace_data = 0,
+        .trace_len = 0,
+        .trace_capacity = 0,
+        .pc = 0,
+        .current_func = 0,
+        .current_block = 0,
+        .prev_block = 0,
+        .retval = 0,
+        .instructions_executed = 0,
+        .instruction_limit = 0,
+        .has_instruction_limit = 0,
+        .halted = 0,
+        .status = status_ok_value,
+        .trace_enabled = 0,
+    }
+}
+
+fn init(sim: &mut Simulator, mod: &ir.IrModule, func_idx: usize) {
+    sim.* = empty_simulator()
+    sim.current_func = func_idx
+    build_block_map(sim, mod, func_idx)
+    build_value_type_map(sim, mod, func_idx)
+    init_globals(sim, mod)
+}
+
+fn set_instruction_limit(sim: &mut Simulator, limit: u64) {
+    sim.instruction_limit = limit
+    sim.has_instruction_limit = 1
+}
+
+fn clear_instruction_limit(sim: &mut Simulator) {
+    sim.instruction_limit = 0
+    sim.has_instruction_limit = 0
+}
+
+fn set_trace(sim: &mut Simulator, enabled: bool) {
+    let flag: u8 = if enabled { 1 as u8 } else { 0 as u8 }
+    sim.trace_enabled = flag
+}
+
+// Records the first failure only: later steps become no-ops, like the seed's
+// error propagation out of the instruction.
+fn fail(sim: &mut Simulator, status: u8) {
+    if sim.status == status_ok_value {
+        sim.status = status
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IR access
+// ---------------------------------------------------------------------------
+
+fn function_at(mod: &ir.IrModule, func_idx: usize) -> ir.Function {
+    let funcs = ir.funcs_of(mod)
+    if func_idx >= funcs.len { unreachable }
+    return list.read_at[ir.Function](funcs.data, func_idx)
+}
+
+fn blocks_of(func: ir.Function) -> list.List[ir.Block] {
+    return list.List[ir.Block]{ .data = func.blocks_data, .len = func.blocks_len, .capacity = func.blocks_capacity }
+}
+
+fn instructions_of(func: ir.Function) -> list.List[ir.Instruction] {
+    return list.List[ir.Instruction]{ .data = func.insts_data, .len = func.insts_len, .capacity = func.insts_capacity }
+}
+
+fn instruction_at(func: ir.Function, index: usize) -> ir.Instruction {
+    return list.read_at[ir.Instruction](func.insts_data, index)
+}
+
+// The operand pool entry `index` of `inst` (u32 elements; the pool base is
+// computed by hand because slice indexing assumes 8-byte slots).
+fn operand(func: ir.Function, inst: ir.Instruction, index: usize) -> u32 {
+    let base = func.ops_data + inst.ops_start as usize * (@sizeOf(u32) as usize)
+    return list.read_at[u32](base, index)
+}
+
+fn operand_base(func: ir.Function, inst: ir.Instruction) -> usize {
+    return func.ops_data + inst.ops_start as usize * (@sizeOf(u32) as usize)
+}
+
+// ---------------------------------------------------------------------------
+// Block and value-type maps
+// ---------------------------------------------------------------------------
+
+fn build_block_map(sim: &mut Simulator, mod: &ir.IrModule, func_idx: usize) {
+    sim.block_pcs_len = 0
+    sim.block_counts_len = 0
+    let func = function_at(mod, func_idx)
+    let blocks = blocks_of(func)
+    mut pcs = block_pcs_of(&sim.*)
+    mut counts = block_counts_of(&sim.*)
+    mut i: usize = 0
+    while i < blocks.len {
+        let block = list.read_at[ir.Block](blocks.data, i)
+        { let _ = list.append(&mut pcs, block.first_inst as usize) }
+        { let _ = list.append(&mut counts, block.inst_count) }
+        i += 1 as usize
+    }
+    set_block_pcs(sim, pcs)
+    set_block_counts(sim, counts)
+}
+
+fn build_value_type_map(sim: &mut Simulator, mod: &ir.IrModule, func_idx: usize) {
+    sim.value_types_len = 0
+    let func = function_at(mod, func_idx)
+    let insts = instructions_of(func)
+    let total = insts.len + func.param_count as usize
+    mut types = value_types_of(&sim.*)
+    mut i: usize = 0
+    while i < total {
+        { let _ = list.append(&mut types, no_type_value()) }
+        i += 1 as usize
+    }
+    i = 0
+    while i < insts.len {
+        let inst = list.read_at[ir.Instruction](insts.data, i)
+        if ir.produces_value(inst.opcode) {
+            list.write_at[u32](types.data, func.param_count as usize + i, inst.type_idx)
+        }
+        i += 1 as usize
+    }
+    set_value_types(sim, types)
+}
+
+fn rebuild_function_maps(sim: &mut Simulator, mod: &ir.IrModule, func_idx: usize) {
+    build_block_map(sim, mod, func_idx)
+    build_value_type_map(sim, mod, func_idx)
+}
+
+// The type of the value in `slot`: false when unknown (a parameter or a
+// non-producing instruction).
+fn type_of_slot(sim: &Simulator, slot: u32, out: &mut ir.TypeIdx) -> bool {
+    let types = value_types_of(&sim.*)
+    if slot as usize >= types.len { return false }
+    let backing = list.read_at[u32](types.data, slot as usize)
+    if backing == no_type_value() { return false }
+    out.* = ir.TypeIdx{ .value = backing }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Slot access
+// ---------------------------------------------------------------------------
+
+fn ensure_slot(sim: &mut Simulator, slot_index: u32) {
+    let idx = slot_index as usize
+    mut slots = slots_of(&sim.*)
+    mut defined = defined_of(&sim.*)
+    while slots.len <= idx {
+        { let _ = list.append(&mut slots, 0 as i64) }
+        { let _ = list.append(&mut defined, 0 as u8) }
+    }
+    set_slots(sim, slots)
+    set_defined(sim, defined)
+}
+
+fn read_slot(sim: &mut Simulator, slot_index: u32) -> i64 {
+    if sim.status != status_ok_value { return 0 }
+    ensure_slot(sim, slot_index)
+    let idx = slot_index as usize
+    let defined = defined_of(&sim.*)
+    if list.read_at[u8](defined.data, idx) == 0 {
+        fail(sim, status_uninitialized_slot_value)
+        return 0
+    }
+    let slots = slots_of(&sim.*)
+    return list.read_at[i64](slots.data, idx)
+}
+
+fn write_slot(sim: &mut Simulator, slot_index: u32, value: i64) {
+    if sim.status != status_ok_value { return }
+    ensure_slot(sim, slot_index)
+    let idx = slot_index as usize
+    let slots = slots_of(&sim.*)
+    list.write_at[i64](slots.data, idx, value)
+    let defined = defined_of(&sim.*)
+    list.write_at[u8](defined.data, idx, 1)
+}
+
+// ---------------------------------------------------------------------------
+// Memory access
+// ---------------------------------------------------------------------------
+
+fn ensure_memory_slot(sim: &mut Simulator, slot_index: u32) {
+    let idx = slot_index as usize
+    mut memory = memory_of(&sim.*)
+    mut defined = memory_defined_of(&sim.*)
+    while memory.len <= idx {
+        { let _ = list.append(&mut memory, 0 as i64) }
+        { let _ = list.append(&mut defined, 0 as u8) }
+    }
+    set_memory(sim, memory)
+    set_memory_defined(sim, defined)
+}
+
+// Unspecified native memory reads deterministically produce zero; an
+// uninitialized SSA slot is still a hard error.
+fn read_memory_slot(sim: &mut Simulator, slot_index: u32) -> i64 {
+    ensure_memory_slot(sim, slot_index)
+    let defined = memory_defined_of(&sim.*)
+    if list.read_at[u8](defined.data, slot_index as usize) == 0 { return 0 }
+    let memory = memory_of(&sim.*)
+    return list.read_at[i64](memory.data, slot_index as usize)
+}
+
+fn write_memory_slot(sim: &mut Simulator, slot_index: u32, value: i64) {
+    ensure_memory_slot(sim, slot_index)
+    let memory = memory_of(&sim.*)
+    list.write_at[i64](memory.data, slot_index as usize, value)
+    let defined = memory_defined_of(&sim.*)
+    list.write_at[u8](defined.data, slot_index as usize, 1)
+}
+
+// Reserve `size` bytes, zero them (valid lowered code may materialize unused
+// enum-payload words but never inspect them), and return the byte address.
+fn allocate_memory(sim: &mut Simulator, size: u32) -> i64 {
+    let slots_needed = (size + 7) / 8
+    let base_index = sim.memory_len as u32
+    if slots_needed != 0 {
+        ensure_memory_slot(sim, base_index + slots_needed - 1)
+    }
+    mut i: usize = base_index as usize
+    let total = sim.memory_len
+    while i < total {
+        write_memory_slot(sim, i as u32, 0)
+        i += 1 as usize
+    }
+    return ((base_index as u64) * 8) as i64
+}
+
+fn write_memory_byte(sim: &mut Simulator, address: u64, byte: u8) {
+    let slot_index = (address / 8) as u32
+    let shift = ((address % 8) * 8) as u32
+    let scale = pow2(shift)
+    let old_word: u64 = read_memory_slot(sim, slot_index) as u64
+    let mask = byte_mask_value * scale
+    let new_word = (old_word & ~mask) | ((byte as u64) * scale)
+    write_memory_slot(sim, slot_index, new_word as i64)
+}
+
+fn write_memory_word(sim: &mut Simulator, address: i64, value: i64) {
+    let byte_address = address as u64
+    let raw = value as u64
+    mut i: usize = 0
+    while i < 8 {
+        let scale = pow2((i * 8) as u32)
+        let byte = ((raw / scale) & byte_mask_value) as u8
+        write_memory_byte(sim, byte_address + i as u64, byte)
+        i += 1 as usize
+    }
+}
+
+fn read_memory_word(sim: &mut Simulator, address: i64) -> i64 {
+    let byte_address = address as u64
+    mut raw: u64 = 0
+    mut i: usize = 0
+    while i < 8 {
+        let current = byte_address + i as u64
+        let slot_index = (current / 8) as u32
+        let shift = ((current % 8) * 8) as u32
+        let word: u64 = read_memory_slot(sim, slot_index) as u64
+        let scale = pow2(shift)
+        let byte = (word / scale) & byte_mask_value
+        raw = raw | byte * pow2((i * 8) as u32)
+        i += 1 as usize
+    }
+    return raw as i64
+}
+
+// Little-endian integer read from the simulator's byte-addressed view of its
+// eight-byte storage slots; unaligned accesses may span two slots.
+fn read_memory(sim: &mut Simulator, mod: &ir.IrModule, address: i64, type_idx: u32) -> i64 {
+    let byte_address = address as u64
+    let ty = ir.type_at(mod, ir.TypeIdx{ .value = type_idx })
+    if ty.kind != ir.int_type_kind() {
+        let base_index = (byte_address / 8) as u32
+        return read_memory_slot(sim, base_index)
+    }
+    let width = (ty.bits / 8) as usize
+    mut raw: u64 = 0
+    mut i: usize = 0
+    while i < width {
+        let current = byte_address + i as u64
+        let slot_index = (current / 8) as u32
+        let shift = ((current % 8) * 8) as u32
+        let word: u64 = read_memory_slot(sim, slot_index) as u64
+        let scale = pow2(shift)
+        let byte = (word / scale) & byte_mask_value
+        raw = raw | byte * pow2((i * 8) as u32)
+        i += 1 as usize
+    }
+    return extend_bits(raw, ty.bits as u16, ty.signed != 0)
+}
+
+// Write the low bytes of an integer, preserving neighboring bytes when an
+// access covers only part of a storage slot.
+fn write_memory(sim: &mut Simulator, mod: &ir.IrModule, address: i64, type_idx: u32, value: i64) {
+    let byte_address = address as u64
+    let ty = ir.type_at(mod, ir.TypeIdx{ .value = type_idx })
+    if ty.kind != ir.int_type_kind() {
+        let base_index = (byte_address / 8) as u32
+        write_memory_slot(sim, base_index, value)
+        return
+    }
+    let width = (ty.bits / 8) as usize
+    let source = value as u64
+    mut i: usize = 0
+    while i < width {
+        let current = byte_address + i as u64
+        let slot_index = (current / 8) as u32
+        let shift = ((current % 8) * 8) as u32
+        let old_word: u64 = read_memory_slot(sim, slot_index) as u64
+        let scale = pow2(shift)
+        let byte_scale = pow2((i * 8) as u32)
+        let byte = (source / byte_scale) & byte_mask_value
+        let mask = byte_mask_value * scale
+        let new_word = (old_word & ~mask) | (byte * scale)
+        write_memory_slot(sim, slot_index, new_word as i64)
+        i += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Globals
+// ---------------------------------------------------------------------------
+
+fn init_globals(sim: &mut Simulator, mod: &ir.IrModule) {
+    let globals = ir.globals_of(mod)
+    mut i: usize = 0
+    while i < globals.len {
+        let global = list.read_at[ir.Global](globals.data, i)
+        mut size: u32 = 0
+        if global.kind == ir.global_kind_string() {
+            let bytes = ir.string_bytes(mod, global.bytes_start, global.bytes_len)
+            size = bytes.len as u32 + 1
+        } else if global.kind == ir.global_kind_data() {
+            size = global.bytes_len
+        } else {
+            size = global.entries_len * 8
+        }
+        let address = allocate_memory(sim, size)
+        mut addresses = global_addresses_of(&sim.*)
+        { let _ = list.append(&mut addresses, address) }
+        set_global_addresses(sim, addresses)
+        i += 1 as usize
+    }
+
+    i = 0
+    while i < globals.len {
+        let global = list.read_at[ir.Global](globals.data, i)
+        let pool = global_addresses_of(&sim.*)
+        let address = list.read_at[i64](pool.data, i)
+        if global.kind == ir.global_kind_string() {
+            let bytes = ir.string_bytes(mod, global.bytes_start, global.bytes_len)
+            mut j: usize = 0
+            while j < bytes.len as usize {
+                let at = (address as u64) + j as u64
+                write_memory_byte(sim, at, bytes[j])
+                j += 1 as usize
+            }
+            write_memory_byte(sim, (address as u64) + bytes.len as u64, 0)
+        } else if global.kind == ir.global_kind_data() {
+            let bytes = ir.string_bytes(mod, global.bytes_start, global.bytes_len)
+            mut j: usize = 0
+            while j < bytes.len as usize {
+                let at = (address as u64) + j as u64
+                write_memory_byte(sim, at, bytes[j])
+                j += 1 as usize
+            }
+            let entries = ir.entries_of(mod)
+            mut r: usize = 0
+            while r < global.entries_len as usize {
+                let slot = global.entries_start as usize + r * 3
+                let base = entries.data + slot * (@sizeOf(u32) as usize)
+                let lo = list.read_at[u32](base, 0) as u64
+                let hi = list.read_at[u32](base, 1) as u64
+                let target = list.read_at[u32](base, 2) as usize
+                let offset = hi * half + lo
+                let target_address = list.read_at[i64](pool.data, target)
+                write_memory_word(sim, address + offset as i64, target_address)
+                r += 1 as usize
+            }
+        } else {
+            let entries = ir.entries_of(mod)
+            mut j: usize = 0
+            while j < global.entries_len as usize {
+                let entry = list.read_at[u32](entries.data, global.entries_start as usize + j)
+                write_memory_word(sim, address + (j * 8) as i64, entry as i64)
+                j += 1 as usize
+            }
+        }
+        i += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Execution
+// ---------------------------------------------------------------------------
+
+// Execute the current function from the current PC until it returns or fails.
+fn run(sim: &mut Simulator, mod: &ir.IrModule) -> u8 {
+    while true {
+        if sim.has_instruction_limit != 0 {
+            if sim.instructions_executed >= sim.instruction_limit {
+                fail(sim, status_instruction_limit_value)
+                return sim.status
+            }
+        }
+        let func = function_at(mod, sim.current_func)
+        if sim.pc >= func.insts_len {
+            fail(sim, status_invalid_branch_target_value)
+            return sim.status
+        }
+        let inst = instruction_at(func, sim.pc)
+        let result_slot: u32 = func.param_count + sim.pc as u32
+        sim.instructions_executed += 1
+        let action = execute_instruction(sim, mod, func, inst, result_slot)
+        if sim.status != status_ok_value {
+            return sim.status
+        }
+        if sim.halted != 0 {
+            if sim.call_stack_len == 0 {
+                return status_ok_value
+            }
+            let frame_idx = sim.call_stack_len - 1
+            let frames = call_stack_of(&sim.*)
+            let frame = list.read_at[CallFrame](frames.data, frame_idx)
+            sim.call_stack_len = frame_idx
+            sim.current_func = frame.func
+            rebuild_function_maps(sim, mod, sim.current_func)
+            sim.current_block = frame.block
+            sim.prev_block = frame.prev_block
+            sim.pc = frame.pc
+            sim.halted = 0
+            if frame.retval_slot != no_slot_value() {
+                write_slot(sim, frame.retval_slot as u32, sim.retval)
+            }
+            continue
+        }
+        if action == pc_advance_value {
+            sim.pc += 1
+        }
+    }
+}
+
+fn jump_to_block(sim: &mut Simulator, mod: &ir.IrModule, target: usize) {
+    let func = function_at(mod, sim.current_func)
+    if target >= func.blocks_len {
+        fail(sim, status_invalid_branch_target_value)
+        return
+    }
+    sim.prev_block = sim.current_block
+    sim.current_block = target
+    let pcs = block_pcs_of(&sim.*)
+    sim.pc = list.read_at[usize](pcs.data, target)
+}
+
+fn enter_frame(sim: &mut Simulator, mod: &ir.IrModule, callee: usize, args_base: usize, args_len: usize, result_slot: u32) {
+    let callee_func = function_at(mod, callee)
+    let resume_pc = sim.pc + 1
+    let frame = CallFrame{
+        .func = sim.current_func,
+        .block = sim.current_block,
+        .prev_block = sim.prev_block,
+        .pc = resume_pc,
+        .retval_slot = result_slot as usize,
+    }
+    mut frames = call_stack_of(&sim.*)
+    { let _ = list.append(&mut frames, frame) }
+    set_call_stack(sim, frames)
+    sim.current_func = callee
+    rebuild_function_maps(sim, mod, callee)
+    sim.current_block = 0
+    sim.pc = 0
+    sim.halted = 0
+    mut i: usize = 0
+    while i < args_len {
+        if i >= callee_func.param_count as usize { break }
+        let arg = list.read_at[u32](args_base, i)
+        let value = read_slot(sim, arg)
+        write_slot(sim, i as u32, value)
+        i += 1 as usize
+    }
+}
+
+fn trace_inst(sim: &mut Simulator, name: String, slot: u32, value: i64) {
+    if sim.trace_enabled == 0 { return }
+    if sim.status != status_ok_value { return }
+    mut trace = trace_of(&sim.*)
+    { let _ = string_builder.append(&mut trace, name) }
+    { let _ = string_builder.append(&mut trace, " %") }
+    { let _ = string_builder.append_u64(&mut trace, slot as u64) }
+    { let _ = string_builder.append(&mut trace, " = ") }
+    { let _ = string_builder.append_i64(&mut trace, value) }
+    { let _ = string_builder.append_byte(&mut trace, '\n') }
+    set_trace_items(sim, trace)
+}
+
+// One instruction. Returns whether the PC advanced by one or was set by a
+// branch/call.
+fn execute_instruction(sim: &mut Simulator, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, result_slot: u32) -> u8 {
+    let opcode = inst.opcode
+    let count = inst.ops_len as usize
+
+    if opcode == ir.iconst_opcode() {
+        let lo = operand(func, inst, 0) as u64
+        let hi = operand(func, inst, 1) as u64
+        let bits = hi * half + lo
+        let value = bits as i64
+        write_slot(sim, result_slot, value)
+        trace_inst(sim, "iconst", result_slot, value)
+        return pc_advance()
+    }
+    if opcode == ir.fconst_opcode() {
+        let lo = operand(func, inst, 0) as u64
+        let hi = operand(func, inst, 1) as u64
+        let bits = hi * half + lo
+        let value = bits as i64
+        write_slot(sim, result_slot, value)
+        trace_inst(sim, "fconst", result_slot, value)
+        return pc_advance()
+    }
+    if opcode == ir.add_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let result = a + b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "add", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.sub_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let result = a - b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "sub", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.mul_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let result = a * b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "mul", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.sdiv_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        if b == 0 {
+            fail(sim, status_divide_by_zero_value)
+            return pc_advance()
+        }
+        let result = a / b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "sdiv", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.udiv_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0) as u64
+        let b = read_slot(sim, op1) as u64
+        if b == 0 {
+            fail(sim, status_divide_by_zero_value)
+            return pc_advance()
+        }
+        let result = (a / b) as i64
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "udiv", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.srem_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        if b == 0 {
+            fail(sim, status_divide_by_zero_value)
+            return pc_advance()
+        }
+        let result = a % b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "srem", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.urem_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0) as u64
+        let b = read_slot(sim, op1) as u64
+        if b == 0 {
+            fail(sim, status_divide_by_zero_value)
+            return pc_advance()
+        }
+        let result = (a % b) as i64
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "urem", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.and_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let result = a & b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "and_op", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.or_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let result = a | b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "or_op", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.xor_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let result = a ^ b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "xor_op", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.shl_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let count = shift_count(sim, b)
+        let scale = pow2(count)
+        let result = ((a as u64) * scale) as i64
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "shl", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.shr_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let count = shift_count(sim, b)
+        let signed = int_result_signed(mod, inst.type_idx)
+        let result = if signed { shr_signed(a, count) } else { shr_unsigned(a, count) }
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "shr", result_slot, result)
+        return pc_advance()
+    }
+    if opcode >= ir.fadd_opcode() && opcode <= ir.fdiv_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let fa: f64 = unsafe { a as f64 }
+        let fb: f64 = unsafe { b as f64 }
+        mut fres: f64 = fa + fb
+        if opcode == ir.fsub_opcode() { fres = fa - fb }
+        if opcode == ir.fmul_opcode() { fres = fa * fb }
+        if opcode == ir.fdiv_opcode() { fres = fa / fb }
+        let result: i64 = unsafe { fres as i64 }
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, ir.opcode_spelling(opcode), result_slot, result)
+        return pc_advance()
+    }
+    if opcode >= ir.icmp_eq_opcode() && opcode <= ir.icmp_uge_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let taken = icmp_result(opcode, a, b)
+        let result: i64 = if taken { 1 as i64 } else { 0 as i64 }
+        write_slot(sim, result_slot, result)
+        let name = "icmp_" + icmp_spelling(opcode)
+        trace_inst(sim, name, result_slot, result)
+        return pc_advance()
+    }
+    if opcode >= ir.fcmp_oeq_opcode() && opcode <= ir.fcmp_oge_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let fa: f64 = unsafe { a as f64 }
+        let fb: f64 = unsafe { b as f64 }
+        let taken = fcmp_result(opcode, fa, fb)
+        let result: i64 = if taken { 1 as i64 } else { 0 as i64 }
+        write_slot(sim, result_slot, result)
+        let name = "fcmp_" + fcmp_spelling(opcode)
+        trace_inst(sim, name, result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.br_opcode() {
+        let target = operand(func, inst, 0) as usize
+        jump_to_block(sim, mod, target)
+        return pc_set()
+    }
+    if opcode == ir.cond_br_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let op2 = operand(func, inst, 2)
+        let cond = read_slot(sim, op0)
+        if cond != 0 {
+            jump_to_block(sim, mod, op1 as usize)
+        } else {
+            jump_to_block(sim, mod, op2 as usize)
+        }
+        return pc_set()
+    }
+    if opcode == ir.table_switch_opcode() {
+        let op0 = operand(func, inst, 0)
+        let lo = operand(func, inst, 1) as u64
+        let hi = operand(func, inst, 2) as u64
+        let target_count = operand(func, inst, 3) as u64
+        let raw: u64 = read_slot(sim, op0) as u64
+        let first_bits = hi * half + lo
+        let index = raw - first_bits
+        if index >= target_count {
+            let raw_value = raw as i64
+            trace_inst(sim, "table_switch trap", op0, raw_value)
+            fail(sim, status_trap_value)
+            return pc_set()
+        }
+        let target = operand(func, inst, 4 + index as usize)
+        let index_value = index as i64
+        trace_inst(sim, "table_switch", op0, index_value)
+        jump_to_block(sim, mod, target as usize)
+        return pc_set()
+    }
+    if opcode == ir.ret_opcode() {
+        let op0 = operand(func, inst, 0)
+        let value = read_slot(sim, op0)
+        sim.retval = value
+        sim.halted = 1
+        trace_inst(sim, "ret", op0, value)
+        return pc_advance()
+    }
+    if opcode == ir.ret_void_opcode() {
+        sim.halted = 1
+        trace_inst(sim, "ret_void", 0, 0)
+        return pc_advance()
+    }
+    if opcode == ir.trap_opcode() {
+        trace_inst(sim, "trap", 0, 0)
+        fail(sim, status_trap_value)
+        return pc_advance()
+    }
+    if opcode == ir.call_opcode() {
+        let callee = operand(func, inst, 0) as usize
+        let base = operand_base(func, inst)
+        enter_frame(sim, mod, callee, base + (@sizeOf(u32) as usize), count - 1, result_slot)
+        return pc_set()
+    }
+    if opcode == ir.call_ptr_opcode() {
+        let record_op = operand(func, inst, 0)
+        let record = read_slot(sim, record_op)
+        let fn_ptr = read_memory_word(sim, record)
+        let env_ptr = read_memory_word(sim, record + 8)
+        let callee = fn_ptr as usize
+        let env_slot = slots_len(&sim.*) as u32
+        write_slot(sim, env_slot, env_ptr)
+        // The record's environment is hidden argument zero, matching native
+        // codegen; call_ptr carries only visible operands.
+        mut args = list.new[u32]()
+        { let _ = list.append(&mut args, env_slot) }
+        mut i: usize = 1
+        while i < count {
+            let arg = operand(func, inst, i)
+            { let _ = list.append(&mut args, arg) }
+            i += 1 as usize
+        }
+        enter_frame(sim, mod, callee, args.data, args.len, result_slot)
+        return pc_set()
+    }
+    if opcode == ir.extern_call_opcode() {
+        fail(sim, status_external_call_value)
+        return pc_advance()
+    }
+    if opcode == ir.alloca_opcode() {
+        let size: u32 = if count == 0 { 8 as u32 } else { operand(func, inst, 0) }
+        let address = allocate_memory(sim, size)
+        write_slot(sim, result_slot, address)
+        trace_inst(sim, "alloca", result_slot, address)
+        return pc_advance()
+    }
+    if opcode == ir.load_opcode() {
+        let op0 = operand(func, inst, 0)
+        let pointer = read_slot(sim, op0)
+        let loaded = read_memory(sim, mod, pointer, inst.type_idx)
+        write_slot(sim, result_slot, loaded)
+        trace_inst(sim, "load", result_slot, loaded)
+        return pc_advance()
+    }
+    if opcode == ir.store_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let pointer = read_slot(sim, op0)
+        let value = read_slot(sim, op1)
+        write_memory(sim, mod, pointer, inst.type_idx, value)
+        trace_inst(sim, "store", op1, value)
+        return pc_advance()
+    }
+    if opcode == ir.ptr_add_opcode() {
+        let op0 = operand(func, inst, 0)
+        let op1 = operand(func, inst, 1)
+        let a = read_slot(sim, op0)
+        let b = read_slot(sim, op1)
+        let result = a + b
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, "ptr_add", result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.malloc_opcode() {
+        let op0 = operand(func, inst, 0)
+        let size_value = read_slot(sim, op0)
+        if size_value < 0 { unreachable }
+        let size = size_value as u32
+        let address = allocate_memory(sim, size)
+        write_slot(sim, result_slot, address)
+        trace_inst(sim, "malloc", result_slot, address)
+        return pc_advance()
+    }
+    if opcode == ir.global_addr_opcode() {
+        let global_index = operand(func, inst, 0) as usize
+        let addresses = global_addresses_of(&sim.*)
+        if global_index >= addresses.len {
+            fail(sim, status_out_of_bounds_slot_value)
+            return pc_advance()
+        }
+        let address = list.read_at[i64](addresses.data, global_index)
+        write_slot(sim, result_slot, address)
+        trace_inst(sim, "global_addr", result_slot, address)
+        return pc_advance()
+    }
+    if opcode == ir.func_addr_opcode() {
+        let function_index = operand(func, inst, 0)
+        let value = function_index as i64
+        write_slot(sim, result_slot, value)
+        trace_inst(sim, "func_addr", result_slot, value)
+        return pc_advance()
+    }
+    if ir.is_conversion(opcode) {
+        let op0 = operand(func, inst, 0)
+        let result = eval_conversion(sim, mod, opcode, op0, inst.type_idx)
+        write_slot(sim, result_slot, result)
+        trace_inst(sim, ir.opcode_spelling(opcode), result_slot, result)
+        return pc_advance()
+    }
+    if opcode == ir.phi_opcode() {
+        mut found: i64 = 0
+        mut has_found = false
+        mut i: usize = 0
+        while i + 1 < count {
+            let incoming_block = operand(func, inst, i + 1) as usize
+            if incoming_block == sim.prev_block {
+                let incoming = operand(func, inst, i)
+                found = read_slot(sim, incoming)
+                has_found = true
+                break
+            }
+            i += 2 as usize
+        }
+        mut value = found
+        if !has_found {
+            let first = operand(func, inst, 0)
+            value = read_slot(sim, first)
+        }
+        write_slot(sim, result_slot, value)
+        trace_inst(sim, "phi", result_slot, value)
+        return pc_advance()
+    }
+    fail(sim, status_unsupported_opcode_value)
+    return pc_advance()
+}
+
+// ---------------------------------------------------------------------------
+// Conversions
+// ---------------------------------------------------------------------------
+
+// Conversions read the source slot's raw 64-bit contents and mirror the
+// machine-code semantics: slots hold values extended to 64 bits, extensions
+// take the low source bits and re-extend, and slot-level reinterpretations
+// (inttoptr, ptrtoint, bitcast) copy the raw bits. Parameters have no recorded
+// type, so their source width is treated as 64.
+fn eval_conversion(sim: &mut Simulator, mod: &ir.IrModule, opcode: u8, src_slot: u32, dst_type_idx: u32) -> i64 {
+    let raw = read_slot(sim, src_slot)
+    let raw_u = raw as u64
+    let dst_ty = ir.type_at(mod, ir.TypeIdx{ .value = dst_type_idx })
+    mut src_bits: u16 = 64
+    mut src_idx = ir.TypeIdx{ .value = 0 }
+    let has_src = type_of_slot(&sim.*, src_slot, &mut src_idx)
+    if has_src {
+        let src_ty = ir.type_at(mod, src_idx)
+        if src_ty.kind == ir.int_type_kind() {
+            src_bits = src_ty.bits as u16
+        } else if src_ty.kind == ir.float_type_kind() {
+            src_bits = src_ty.bits as u16
+        }
+    }
+    if opcode == ir.sext_opcode() {
+        return extend_bits(raw_u, src_bits, true)
+    }
+    if opcode == ir.zext_opcode() {
+        return extend_bits(raw_u, src_bits, false)
+    }
+    if opcode == ir.trunc_opcode() {
+        if dst_ty.kind != ir.int_type_kind() { return raw }
+        let dst_bits = dst_ty.bits as u16
+        if dst_bits >= 64 { return raw }
+        let mask = low_mask(dst_bits as u32)
+        let low = raw_u & mask
+        return extend_bits(low, dst_bits, dst_ty.signed != 0)
+    }
+    if opcode == ir.fptosi_opcode() {
+        let f: f64 = unsafe { raw as f64 }
+        // x86 cvttsd2si: NaN and out-of-range inputs yield 0x8000...0.
+        if f != f {
+            return indefinite_integer()
+        }
+        if f >= 9223372036854775808.0 {
+            return indefinite_integer()
+        }
+        if f < -9223372036854775808.0 {
+            return indefinite_integer()
+        }
+        return trunc_to_i64(f)
+    }
+    if opcode == ir.sitofp_opcode() {
+        let f = int_to_float(raw)
+        return unsafe { f as i64 }
+    }
+    if opcode == ir.fptrunc_opcode() {
+        let f: f64 = unsafe { raw as f64 }
+        if dst_ty.kind != ir.float_type_kind() { return raw }
+        let dst_bits = dst_ty.bits
+        if dst_bits == 16 {
+            return round_through_f16(f)
+        }
+        if dst_bits == 32 {
+            return round_through_f32(f)
+        }
+        return raw
+    }
+    if opcode == ir.fpext_opcode() {
+        let f: f64 = unsafe { raw as f64 }
+        if src_bits == 16 {
+            return round_through_f16(f)
+        }
+        if src_bits == 32 {
+            return round_through_f32(f)
+        }
+        return raw
+    }
+    return raw
+}
+
+fn indefinite_integer() -> i64 {
+    return 0 - 9223372036854775807 - 1
+}
+
+fn int_result_signed(mod: &ir.IrModule, type_idx: u32) -> bool {
+    let ty = ir.type_at(mod, ir.TypeIdx{ .value = type_idx })
+    if ty.kind != ir.int_type_kind() { return false }
+    return ty.signed != 0
+}
+
+fn icmp_spelling(opcode: u8) -> String {
+    if opcode == ir.icmp_eq_opcode() { return "eq" }
+    if opcode == ir.icmp_ne_opcode() { return "ne" }
+    if opcode == ir.icmp_slt_opcode() { return "slt" }
+    if opcode == ir.icmp_sle_opcode() { return "sle" }
+    if opcode == ir.icmp_sgt_opcode() { return "sgt" }
+    if opcode == ir.icmp_sge_opcode() { return "sge" }
+    if opcode == ir.icmp_ult_opcode() { return "ult" }
+    if opcode == ir.icmp_ule_opcode() { return "ule" }
+    if opcode == ir.icmp_ugt_opcode() { return "ugt" }
+    if opcode == ir.icmp_uge_opcode() { return "uge" }
+    return "?"
+}
+
+fn fcmp_spelling(opcode: u8) -> String {
+    if opcode == ir.fcmp_oeq_opcode() { return "oeq" }
+    if opcode == ir.fcmp_one_opcode() { return "one" }
+    if opcode == ir.fcmp_olt_opcode() { return "olt" }
+    if opcode == ir.fcmp_ole_opcode() { return "ole" }
+    if opcode == ir.fcmp_ogt_opcode() { return "ogt" }
+    if opcode == ir.fcmp_oge_opcode() { return "oge" }
+    return "?"
+}
+
+fn icmp_result(opcode: u8, a: i64, b: i64) -> bool {
+    if opcode == ir.icmp_eq_opcode() { return a == b }
+    if opcode == ir.icmp_ne_opcode() { return a != b }
+    if opcode == ir.icmp_slt_opcode() { return a < b }
+    if opcode == ir.icmp_sle_opcode() { return a <= b }
+    if opcode == ir.icmp_sgt_opcode() { return a > b }
+    if opcode == ir.icmp_sge_opcode() { return a >= b }
+    let au = a as u64
+    let bu = b as u64
+    if opcode == ir.icmp_ult_opcode() { return au < bu }
+    if opcode == ir.icmp_ule_opcode() { return au <= bu }
+    if opcode == ir.icmp_ugt_opcode() { return au > bu }
+    if opcode == ir.icmp_uge_opcode() { return au >= bu }
+    return false
+}
+
+fn fcmp_result(opcode: u8, a: f64, b: f64) -> bool {
+    if opcode == ir.fcmp_oeq_opcode() { return a == b }
+    if opcode == ir.fcmp_one_opcode() { return a != b }
+    if opcode == ir.fcmp_olt_opcode() { return a < b }
+    if opcode == ir.fcmp_ole_opcode() { return a <= b }
+    if opcode == ir.fcmp_ogt_opcode() { return a > b }
+    if opcode == ir.fcmp_oge_opcode() { return a >= b }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Bit arithmetic (the backend's shift support is incomplete, so every shift
+// is a multiply/divide loop; counts are masked to 6 bits like the machine).
+// ---------------------------------------------------------------------------
+
+fn pow2(bits: u32) -> u64 {
+    mut value: u64 = 1
+    mut i: u32 = 0
+    while i < bits {
+        value = value * 2
+        i += 1
+    }
+    return value
+}
+
+fn low_mask(bits: u32) -> u64 {
+    if bits >= 64 { let zero: u64 = 0; return ~zero }
+    return pow2(bits) - 1
+}
+
+// Takes the low `bits` bits of raw and extends them to 64 bits.
+fn extend_bits(raw: u64, bits: u16, signed: bool) -> i64 {
+    if bits == 0 { return 0 }
+    if bits >= 64 { return raw as i64 }
+    let mask = low_mask(bits as u32)
+    let low = raw & mask
+    if !signed { return low as i64 }
+    let sign_bit = pow2(bits as u32 - 1)
+    if (low & sign_bit) != 0 {
+        return (low | ~mask) as i64
+    }
+    return low as i64
+}
+
+fn shift_count(sim: &mut Simulator, value: i64) -> u32 {
+    if value < 0 {
+        fail(sim, status_unsupported_opcode_value)
+        return 0
+    }
+    if value >= 64 {
+        fail(sim, status_unsupported_opcode_value)
+        return 0
+    }
+    return value as u32
+}
+
+// Arithmetic right shift: floor division by 2^count.
+fn shr_signed(value: i64, count: u32) -> i64 {
+    if count == 0 { return value }
+    let divisor = pow2(count) as i64
+    if value >= 0 { return value / divisor }
+    let adjusted = value - (divisor - 1)
+    return adjusted / divisor
+}
+
+fn shr_unsigned(value: i64, count: u32) -> i64 {
+    let bits = value as u64
+    let divisor = pow2(count)
+    return (bits / divisor) as i64
+}
+
+// Numeric f64 -> i64 truncation toward zero without a same-width cast (which
+// the language reserves for unsafe bitcasts): split at 2^32, convert each half
+// through a narrower numeric cast, and recombine.
+fn trunc_to_i64(value: f64) -> i64 {
+    let negative = value < 0.0
+    let magnitude: f64 = if negative { -value } else { value }
+    let hi_f = magnitude / 4294967296.0
+    let hi = hi_f as u32
+    let hi_wide: f64 = hi as f64
+    let lo_f = magnitude - hi_wide * 4294967296.0
+    let lo = lo_f as u32
+    let bits: u64 = (hi as u64) * half + (lo as u64)
+    let truncated = bits as i64
+    if negative { return -truncated }
+    return truncated
+}
+
+// Numeric i64 -> f64 conversion without a same-width cast: split the magnitude
+// into two u32 halves (each converts numerically) and combine in f64.
+fn int_to_float(value: i64) -> f64 {
+    let negative = value < 0
+    let magnitude: u64 = if negative { (0 - value) as u64 } else { value as u64 }
+    let hi = (magnitude / half) as u32
+    let lo = (magnitude % half) as u32
+    let hi_f: f64 = hi as f64
+    let lo_f: f64 = lo as f64
+    let combined = hi_f * 4294967296.0 + lo_f
+    if negative { return -combined }
+    return combined
+}
+
+// f32 -> f64 widening from the f32 bit pattern. The backend's f32->f64 cast
+// copies bits instead of converting, so the exponent/mantissa are decoded by
+// hand (the value is exact: every f32 is representable in f64).
+fn f32_to_f64(bits: u32) -> f64 {
+    let sign_bit: u32 = 2147483648
+    let exponent_scale: u32 = 8388608
+    let mantissa_mask: u32 = 8388607
+    let negative = (bits & sign_bit) != 0
+    let exponent = (bits / exponent_scale) % 256
+    let mantissa = bits % mantissa_mask
+    let sign: f64 = if negative { -1.0 } else { 1.0 }
+    if exponent == 255 {
+        if mantissa != 0 {
+            return unsafe { 9221120237041090560 as f64 }
+        }
+        return sign * unsafe { 9218868437227405312 as f64 }
+    }
+    if exponent == 0 {
+        if mantissa == 0 { return sign * 0.0 }
+        let m: f64 = mantissa as f64
+        return sign * m * pow2f(-149)
+    }
+    let m: f64 = mantissa as f64
+    let fraction = m / 8388608.0 + 1.0
+    let scale = pow2f(exponent as i32 - 127)
+    return sign * fraction * scale
+}
+
+// 2^exp as f64 (exp may be negative).
+fn pow2f(exp: i32) -> f64 {
+    mut value: f64 = 1.0
+    if exp >= 0 {
+        mut i: i32 = 0
+        while i < exp {
+            value = value * 2.0
+            i += 1
+        }
+    } else {
+        mut i: i32 = 0
+        while i < 0 - exp {
+            value = value * 0.5
+            i += 1
+        }
+    }
+    return value
+}
+
+// f16 <-> f64 through explicit bit routines: the source language has no f16
+// type, but the IR conversion opcodes know it (docs/selfhost-checklist.md).
+fn f16_to_f64(half_bits: u32) -> f64 {
+    let negative = half_bits >= f16_sign
+    let exponent = (half_bits / f16_exp_unit) % 32
+    let fraction = half_bits % f16_exp_unit
+    let sign: f64 = if negative { -1.0 } else { 1.0 }
+    if exponent == 31 {
+        if fraction != 0 {
+            return unsafe { 9221120237041090560 as f64 }
+        }
+        return sign * unsafe { 9218868437227405312 as f64 }
+    }
+    if exponent == 0 {
+        if fraction == 0 { return sign * 0.0 }
+        let m: f64 = fraction as f64
+        return sign * m * pow2f(-24)
+    }
+    let m: f64 = fraction as f64
+    let mantissa = m / 1024.0 + 1.0
+    return sign * mantissa * pow2f(exponent as i32 - 15)
+}
+
+fn round_up(remainder: u64, half: u64, quotient: u64) -> u64 {
+    if remainder > half { return 1 }
+    if remainder == half && (quotient % 2) == 1 { return 1 }
+    return 0
+}
+
+// Round an f64 to f16 precision (nearest, ties to even) and return the half
+// bit pattern.
+fn f64_to_f16_bits(value: f64) -> u32 {
+    let bits: u64 = unsafe { value as u64 }
+    let sign: u32 = if (bits / pow2(63)) != 0 { f16_sign } else { 0 as u32 }
+    let exp64 = (bits / pow2(52)) % 2048
+    let frac64 = bits % pow2(52)
+    if exp64 == 2047 {
+        if frac64 != 0 { return sign | f16_nan }
+        return sign | f16_inf
+    }
+    if exp64 == 0 { return sign }
+    let e = exp64 as i32 - 1023
+    if e > 15 { return sign | f16_inf }
+    if e >= -14 {
+        let divisor = pow2(42)
+        let half = pow2(41)
+        mut q = frac64 / divisor
+        let rem = frac64 % divisor
+        q += round_up(rem, half, q)
+        mut exp16 = e + 15
+        if q == 1024 {
+            q = 0
+            exp16 += 1
+            if exp16 > 30 { return sign | f16_inf }
+        }
+        return sign | ((exp16 as u32) * f16_exp_unit) | (q as u32)
+    }
+    // Subnormal half: round value / 2^-24 = total / 2^(28 - e).
+    let shift = 28 - e
+    if shift >= 54 { return sign }
+    let total: u64 = pow2(52) + frac64
+    let divisor = pow2(shift as u32)
+    let half = pow2((shift - 1) as u32)
+    mut q = total / divisor
+    let rem = total % divisor
+    q += round_up(rem, half, q)
+    if q >= f16_exp_unit as u64 { return sign | f16_exp_unit }
+    return sign | (q as u32)
+}
+
+fn round_through_f16(value: f64) -> i64 {
+    let bits = f64_to_f16_bits(value)
+    let widened = f16_to_f64(bits)
+    return unsafe { widened as i64 }
+}
+
+// Round an f64 through f32 precision and widen back, returning f64 bits.
+fn round_through_f32(value: f64) -> i64 {
+    let narrowed: f32 = value as f32
+    let bits: u32 = unsafe { narrowed as u32 }
+    let widened = f32_to_f64(bits)
+    return unsafe { widened as i64 }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+fn empty_outcome() -> RunOutcome {
+    return RunOutcome{ .status = status_ok_value, .retval = 0, .instructions = 0, .memory_words = 0 }
+}
+
+fn run_function(mod: &ir.IrModule, func_idx: usize, limit: u64, trace: bool, out: &mut RunOutcome) -> u8 {
+    mut sim = empty_simulator()
+    { init(&mut sim, mod, func_idx) }
+    { set_instruction_limit(&mut sim, limit) }
+    if trace { set_trace(&mut sim, true) }
+    let status = { run(&mut sim, mod) }
+    out.status = status
+    out.retval = sim.retval
+    out.instructions = sim.instructions_executed
+    out.memory_words = memory_len(&sim)
+    return status
+}
