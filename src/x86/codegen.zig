@@ -1,8 +1,8 @@
 const std = @import("std");
-const ir = @import("ir/ir.zig");
-const obj_elf = @import("obj_elf.zig");
-const obj_pe = @import("obj_pe.zig");
-const ferro = @import("ferro.zig");
+const ir = @import("../ir/ir.zig");
+const obj_elf = @import("../obj_elf.zig");
+const obj_pe = @import("../obj_pe.zig");
+const ferro = @import("../ferro.zig");
 const Allocator = std.mem.Allocator;
 
 pub const table_switch_symbol_prefix = "__wfr_switch_";
@@ -2314,7 +2314,7 @@ test "object emission: initialized data global with an intra-data ADDR64 relocat
 }
 
 test "closure+prelude program has only wfr_std_ undefined symbols (ELF64)" {
-    const api = @import("api.zig");
+    const api = @import("../api.zig");
     const ctx = try api.Context.init(std.testing.allocator, .linux_x86_64);
     defer ctx.deinit();
 

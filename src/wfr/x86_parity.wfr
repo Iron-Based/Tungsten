@@ -1,0 +1,191 @@
+// x86-64 emission parity: every manifest case runs its `.wfir` input through
+// the Wolframite emitter and must reproduce the seed's machine-code record
+// byte for byte: text/data bytes, symbol table, and relocations.
+//
+// The manifest is one `case-id input-path` pair per line; the expected record
+// is tests/parity/x86/expected/<case-id>.txt, produced by
+// `zig build parity -- x86 <input> <record>`.
+
+import ir
+import lib::fs
+import lib::list
+import lib::mem
+import lib::string_builder
+import reader
+import x86
+
+fn append_text(out: &mut list.List[u8], text: String) -> bool {
+    let result = { string_builder.append(out, text) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_byte(out: &mut list.List[u8], value: u8) -> bool {
+    let result = { string_builder.append_byte(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_uint(out: &mut list.List[u8], value: u64) -> bool {
+    let result = { string_builder.append_u64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_int(out: &mut list.List[u8], value: i64) -> bool {
+    let result = { string_builder.append_i64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_hex(out: &mut list.List[u8], bytes: []u8) -> bool {
+    let digits = "0123456789abcdef"
+    let len = bytes.len as usize
+    mut i: usize = 0
+    while i < len {
+        let b = bytes[i]
+        if !append_byte(out, digits[(b / 16) as usize]) { return false }
+        if !append_byte(out, digits[(b % 16) as usize]) { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+// The seed producer's record text.
+fn format_record(cg: &x86.CodeGen, out: &mut list.List[u8]) -> bool {
+    if !append_text(out, "wfr-x86 1\n") { return false }
+    let status = { x86.status_of(cg) }
+    if !append_text(out, "status ") { return false }
+    if !append_text(out, x86.status_name(status)) { return false }
+    if !append_text(out, "\n") { return false }
+    if status != x86.status_ok() { return true }
+    if !append_text(out, "text ") { return false }
+    if !append_hex(out, x86.text_bytes(cg)) { return false }
+    if !append_text(out, "\ndata ") { return false }
+    if !append_hex(out, x86.data_bytes(cg)) { return false }
+    if !append_text(out, "\n") { return false }
+
+    let symbol_total = { x86.symbol_count(cg) }
+    if !append_text(out, "symbols ") { return false }
+    if !append_uint(out, symbol_total as u64) { return false }
+    if !append_text(out, "\n") { return false }
+    mut i: usize = 0
+    while i < symbol_total {
+        let sym = { x86.symbol_at(cg, i) }
+        if !append_text(out, x86.name_bytes(cg, sym.name_start, sym.name_len)) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_uint(out, sym.section_idx as u64) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_uint(out, sym.value) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_uint(out, sym.size) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_uint(out, sym.is_func as u64) { return false }
+        if !append_text(out, "\n") { return false }
+        i += 1 as usize
+    }
+
+    let reloc_total = { x86.reloc_count(cg) }
+    if !append_text(out, "relocs ") { return false }
+    if !append_uint(out, reloc_total as u64) { return false }
+    if !append_text(out, "\n") { return false }
+    i = 0
+    while i < reloc_total {
+        let rel = { x86.reloc_at(cg, i) }
+        if !append_uint(out, rel.section_idx as u64) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_uint(out, rel.offset) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_text(out, x86.name_bytes(cg, rel.name_start, rel.name_len)) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_text(out, x86.reloc_kind_name(rel.kind)) { return false }
+        if !append_text(out, " ") { return false }
+        if !append_int(out, rel.addend) { return false }
+        if !append_text(out, "\n") { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn check_case(source_path: String, expected_path: String) -> bool {
+    mut source: []u8 = mem.raw_slice[u8](0, 0)
+    let source_read = { fs.slurp_file(source_path, &mut source) }
+    if match source_read { Ok(_) => false, Err(_) => true } {
+        print("x86 parity: cannot read " + source_path)
+        return false
+    }
+    mut expected: []u8 = mem.raw_slice[u8](0, 0)
+    let expected_read = { fs.slurp_file(expected_path, &mut expected) }
+    if match expected_read { Ok(_) => false, Err(_) => true } {
+        print("x86 parity: cannot read " + expected_path)
+        return false
+    }
+
+    mut mod = ir.new(ir.linux_target())
+    mut diag = reader.Diagnostic{
+        .kind = 0,
+        .line = 0,
+        .column = 0,
+        .msg_data = 0,
+        .msg_len = 0,
+        .msg_capacity = 0,
+    }
+    let ok = { reader.parse_module(&mut mod, source, &mut diag) }
+    if !ok {
+        print("x86 parity: parse failed for " + source_path)
+        return false
+    }
+
+    mut cg = x86.init()
+    { x86.emit_module(&mut cg, &mod) }
+
+    mut out = string_builder.new()
+    let formatted = { format_record(&cg, &mut out) }
+    if !formatted { return false }
+    let written = { string_builder.bytes(&out) }
+    if !string_eq(written, expected) {
+        print("x86 parity: record mismatch in " + source_path)
+        print("--- expected ---")
+        print(expected)
+        print("--- actual ---")
+        print(written)
+        return false
+    }
+    return true
+}
+
+fn check_manifest(manifest_path: String) -> bool {
+    mut manifest: []u8 = mem.raw_slice[u8](0, 0)
+    let manifest_read = { fs.slurp_file(manifest_path, &mut manifest) }
+    if match manifest_read { Ok(_) => false, Err(_) => true } {
+        print("x86 parity: cannot read " + manifest_path)
+        return false
+    }
+    let manifest_len = manifest.len as usize
+    mut cursor: usize = 0
+    mut count: usize = 0
+    while cursor < manifest_len {
+        let line_start = cursor
+        while cursor < manifest_len && manifest[cursor] != '\n' { cursor += 1 as usize }
+        mut line_end = cursor
+        if line_end > line_start && manifest[line_end - 1] == '\r' { line_end -= 1 }
+        if cursor < manifest_len { cursor += 1 as usize }
+        if line_end == line_start { continue }
+        // `case-id input-path`
+        mut space = line_start
+        while space < line_end && manifest[space] != ' ' { space += 1 as usize }
+        if space == line_end { return false }
+        let case_id = manifest[line_start..space]
+        let path_start = space + 1 as usize
+        let source_path = manifest[path_start..line_end]
+        let expected_path = "tests/parity/x86/expected/" + case_id + ".txt"
+        if !check_case(source_path, expected_path) { return false }
+        count += 1 as usize
+    }
+    print("x86 parity: " + itoa(count as i64) + " machine-code records match the seed emitter")
+    return true
+}
+
+test "machine-code records match the seed emitter" {
+    let baseline = mem.allocation_count()
+    region work {
+        assert(check_manifest("libs/backend/src/wfr/x86_parity.manifest"))
+    }
+    assert(mem.allocation_count() == baseline)
+}

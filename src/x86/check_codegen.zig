@@ -19,11 +19,11 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ferro_types = @import("ferro_types.zig");
-const ferro = @import("ferro.zig");
-const ir = @import("ir/ir.zig");
+const ferro_types = @import("../ferro_types.zig");
+const ferro = @import("../ferro.zig");
+const ir = @import("../ir/ir.zig");
 const codegen = @import("codegen.zig");
-const obj_elf = @import("obj_elf.zig");
+const obj_elf = @import("../obj_elf.zig");
 const Object = ferro_types.Object;
 const Symbol = ferro_types.Symbol;
 const Section = ferro_types.Section;

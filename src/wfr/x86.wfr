@@ -1,0 +1,1717 @@
+// x86-64 emission core (the seed's libs/backend/src/x86/codegen.zig): frame layout,
+// the byte encoder, integer ALU, loads/stores, branches and calls. Every SSA
+// value lives in one 8-byte stack slot and rax/rdx/xmm0 are the only scratch
+// registers, mirroring the seed's register assignment byte for byte.
+
+import ir
+import lib::list
+import lib::mem
+
+// Object sections: 0 is undefined/NULL, 1 .text, 2 .data.
+let section_text: u32 = 1
+let section_data: u32 = 2
+
+let reloc_pc32: u8 = 0
+let reloc_addr64: u8 = 1
+
+let status_ok_value: u8 = 0
+let status_unsupported_opcode_value: u8 = 1
+let status_unsupported_int_width_value: u8 = 2
+
+fn status_ok() -> u8 { return status_ok_value }
+fn status_unsupported_opcode() -> u8 { return status_unsupported_opcode_value }
+fn status_unsupported_int_width() -> u8 { return status_unsupported_int_width_value }
+
+fn status_name(status: u8) -> String {
+    if status == status_ok_value { return "ok" }
+    if status == status_unsupported_opcode_value { return "UnsupportedOpcode" }
+    if status == status_unsupported_int_width_value { return "UnsupportedIntWidth" }
+    return "Unknown"
+}
+
+let half: u64 = 4294967296
+
+// One entry of the object symbol table. Names live in the module's name pool.
+struct Symbol {
+    name_start: u32,
+    name_len: u32,
+    section_idx: u32,
+    value: u64,
+    size: u64,
+    is_func: u8,
+}
+
+// One relocation site. `kind` is pc32 or addr64.
+struct Reloc {
+    section_idx: u32,
+    offset: u64,
+    name_start: u32,
+    name_len: u32,
+    kind: u8,
+    addend: i64,
+}
+
+// A pending rel32 branch patch: the displacement lands at `site`, pointing at
+// block `target`.
+struct BranchPatch {
+    site: u32,
+    target: u32,
+}
+
+// Emission state. All lists are flat region-owned descriptors.
+struct CodeGen {
+    param_count: u32,
+    value_offsets_data: usize,
+    value_offsets_len: usize,
+    value_offsets_capacity: usize,
+    alloca_offsets_data: usize,
+    alloca_offsets_len: usize,
+    alloca_offsets_capacity: usize,
+    block_offsets_data: usize,
+    block_offsets_len: usize,
+    block_offsets_capacity: usize,
+    branch_patches_data: usize,
+    branch_patches_len: usize,
+    branch_patches_capacity: usize,
+    text_data: usize,
+    text_len: usize,
+    text_capacity: usize,
+    data_data: usize,
+    data_len: usize,
+    data_capacity: usize,
+    relocs_data: usize,
+    relocs_len: usize,
+    relocs_capacity: usize,
+    symbols_data: usize,
+    symbols_len: usize,
+    symbols_capacity: usize,
+    names_data: usize,
+    names_len: usize,
+    names_capacity: usize,
+    status: u8,
+}
+
+// ---------------------------------------------------------------------------
+// List views
+// ---------------------------------------------------------------------------
+
+fn value_offsets_of(cg: &CodeGen) -> list.List[i32] {
+    return list.List[i32]{ .data = cg.value_offsets_data, .len = cg.value_offsets_len, .capacity = cg.value_offsets_capacity }
+}
+
+fn set_value_offsets(cg: &mut CodeGen, items: list.List[i32]) {
+    cg.value_offsets_data = items.data
+    cg.value_offsets_len = items.len
+    cg.value_offsets_capacity = items.capacity
+}
+
+fn alloca_offsets_of(cg: &CodeGen) -> list.List[i32] {
+    return list.List[i32]{ .data = cg.alloca_offsets_data, .len = cg.alloca_offsets_len, .capacity = cg.alloca_offsets_capacity }
+}
+
+fn set_alloca_offsets(cg: &mut CodeGen, items: list.List[i32]) {
+    cg.alloca_offsets_data = items.data
+    cg.alloca_offsets_len = items.len
+    cg.alloca_offsets_capacity = items.capacity
+}
+
+fn block_offsets_of(cg: &CodeGen) -> list.List[u32] {
+    return list.List[u32]{ .data = cg.block_offsets_data, .len = cg.block_offsets_len, .capacity = cg.block_offsets_capacity }
+}
+
+fn set_block_offsets(cg: &mut CodeGen, items: list.List[u32]) {
+    cg.block_offsets_data = items.data
+    cg.block_offsets_len = items.len
+    cg.block_offsets_capacity = items.capacity
+}
+
+fn branch_patches_of(cg: &CodeGen) -> list.List[BranchPatch] {
+    return list.List[BranchPatch]{ .data = cg.branch_patches_data, .len = cg.branch_patches_len, .capacity = cg.branch_patches_capacity }
+}
+
+fn set_branch_patches(cg: &mut CodeGen, items: list.List[BranchPatch]) {
+    cg.branch_patches_data = items.data
+    cg.branch_patches_len = items.len
+    cg.branch_patches_capacity = items.capacity
+}
+
+fn text_of(cg: &CodeGen) -> list.List[u8] {
+    return list.List[u8]{ .data = cg.text_data, .len = cg.text_len, .capacity = cg.text_capacity }
+}
+
+fn set_text(cg: &mut CodeGen, items: list.List[u8]) {
+    cg.text_data = items.data
+    cg.text_len = items.len
+    cg.text_capacity = items.capacity
+}
+
+fn data_of(cg: &CodeGen) -> list.List[u8] {
+    return list.List[u8]{ .data = cg.data_data, .len = cg.data_len, .capacity = cg.data_capacity }
+}
+
+fn set_data(cg: &mut CodeGen, items: list.List[u8]) {
+    cg.data_data = items.data
+    cg.data_len = items.len
+    cg.data_capacity = items.capacity
+}
+
+fn relocs_of(cg: &CodeGen) -> list.List[Reloc] {
+    return list.List[Reloc]{ .data = cg.relocs_data, .len = cg.relocs_len, .capacity = cg.relocs_capacity }
+}
+
+fn set_relocs(cg: &mut CodeGen, items: list.List[Reloc]) {
+    cg.relocs_data = items.data
+    cg.relocs_len = items.len
+    cg.relocs_capacity = items.capacity
+}
+
+fn symbols_of(cg: &CodeGen) -> list.List[Symbol] {
+    return list.List[Symbol]{ .data = cg.symbols_data, .len = cg.symbols_len, .capacity = cg.symbols_capacity }
+}
+
+fn set_symbols(cg: &mut CodeGen, items: list.List[Symbol]) {
+    cg.symbols_data = items.data
+    cg.symbols_len = items.len
+    cg.symbols_capacity = items.capacity
+}
+
+fn names_of(cg: &CodeGen) -> list.List[u8] {
+    return list.List[u8]{ .data = cg.names_data, .len = cg.names_len, .capacity = cg.names_capacity }
+}
+
+fn set_names(cg: &mut CodeGen, items: list.List[u8]) {
+    cg.names_data = items.data
+    cg.names_len = items.len
+    cg.names_capacity = items.capacity
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle
+// ---------------------------------------------------------------------------
+
+fn empty_codegen() -> CodeGen {
+    return CodeGen{
+        .param_count = 0,
+        .value_offsets_data = 0,
+        .value_offsets_len = 0,
+        .value_offsets_capacity = 0,
+        .alloca_offsets_data = 0,
+        .alloca_offsets_len = 0,
+        .alloca_offsets_capacity = 0,
+        .block_offsets_data = 0,
+        .block_offsets_len = 0,
+        .block_offsets_capacity = 0,
+        .branch_patches_data = 0,
+        .branch_patches_len = 0,
+        .branch_patches_capacity = 0,
+        .text_data = 0,
+        .text_len = 0,
+        .text_capacity = 0,
+        .data_data = 0,
+        .data_len = 0,
+        .data_capacity = 0,
+        .relocs_data = 0,
+        .relocs_len = 0,
+        .relocs_capacity = 0,
+        .symbols_data = 0,
+        .symbols_len = 0,
+        .symbols_capacity = 0,
+        .names_data = 0,
+        .names_len = 0,
+        .names_capacity = 0,
+        .status = status_ok_value,
+    }
+}
+
+fn init() -> CodeGen {
+    return empty_codegen()
+}
+
+// Records the first failure only; later emissions become no-ops.
+fn fail(cg: &mut CodeGen, status: u8) {
+    if cg.status == status_ok_value {
+        cg.status = status
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Raw encoder
+// ---------------------------------------------------------------------------
+
+fn emit_byte(cg: &mut CodeGen, value: u8) {
+    if cg.status != status_ok_value { return }
+    mut text = text_of(&cg.*)
+    { let _ = list.append(&mut text, value) }
+    set_text(cg, text)
+}
+
+fn emit_u32_bytes(cg: &mut CodeGen, value: u32) {
+    emit_byte(cg, (value & 255) as u8)
+    emit_byte(cg, ((value / 256) & 255) as u8)
+    emit_byte(cg, ((value / 65536) & 255) as u8)
+    emit_byte(cg, ((value / 16777216) & 255) as u8)
+}
+
+fn emit_i32(cg: &mut CodeGen, value: i32) {
+    emit_u32_bytes(cg, value as u32)
+}
+
+fn emit_u64_bytes(cg: &mut CodeGen, value: u64) {
+    mut scale: u64 = 1
+    mut i: usize = 0
+    while i < 8 {
+        let byte = ((value / scale) & 255) as u8
+        emit_byte(cg, byte)
+        if i < 7 { scale = scale * 256 }
+        i += 1 as usize
+    }
+}
+
+fn emit_i64(cg: &mut CodeGen, value: i64) {
+    emit_u64_bytes(cg, value as u64)
+}
+
+// Overwrite four bytes already emitted in the text buffer.
+fn patch_u32(cg: &mut CodeGen, site: usize, value: u32) {
+    let text = text_of(&cg.*)
+    list.write_at[u8](text.data, site, (value & 255) as u8)
+    list.write_at[u8](text.data, site + 1 as usize, ((value / 256) & 255) as u8)
+    list.write_at[u8](text.data, site + 2 as usize, ((value / 65536) & 255) as u8)
+    list.write_at[u8](text.data, site + 3 as usize, ((value / 16777216) & 255) as u8)
+}
+
+// ---------------------------------------------------------------------------
+// Symbols, names and relocations
+// ---------------------------------------------------------------------------
+
+fn push_name_bytes(cg: &mut CodeGen, bytes: []u8) {
+    mut names = names_of(&cg.*)
+    mut i: usize = 0
+    while i < bytes.len as usize {
+        { let _ = list.append(&mut names, bytes[i]) }
+        i += 1 as usize
+    }
+    set_names(cg, names)
+}
+
+// Interns `bytes` verbatim and returns the start offset.
+fn intern_name(cg: &mut CodeGen, bytes: []u8) -> u32 {
+    let start = cg.names_len as u32
+    push_name_bytes(cg, bytes)
+    return start
+}
+
+// Interns `_` + `bytes` (the object symbol spelling of a function) and
+// returns the start offset.
+fn intern_func_name(cg: &mut CodeGen, bytes: []u8) -> u32 {
+    let start = cg.names_len as u32
+    push_name_byte(cg, '_')
+    push_name_bytes(cg, bytes)
+    return start
+}
+
+fn push_name_byte(cg: &mut CodeGen, value: u8) {
+    mut names = names_of(&cg.*)
+    { let _ = list.append(&mut names, value) }
+    set_names(cg, names)
+}
+
+fn name_byte(cg: &CodeGen, index: u32) -> u8 {
+    let names = names_of(cg)
+    if index as usize >= names.len { unreachable }
+    return list.read_at[u8](names.data, index as usize)
+}
+
+// A view of an interned name.
+fn name_bytes(cg: &CodeGen, start: u32, len: u32) -> []u8 {
+    let names = names_of(cg)
+    let from = start as usize
+    if from + len as usize > names.len { unreachable }
+    return mem.raw_slice[u8](names.data + from, len as usize)
+}
+
+fn push_symbol(cg: &mut CodeGen, name_start: u32, name_len: u32, section_idx: u32, value: u64, size: u64, is_func: u8) {
+    mut symbols = symbols_of(&cg.*)
+    { let _ = list.append(&mut symbols, Symbol{ .name_start = name_start, .name_len = name_len, .section_idx = section_idx, .value = value, .size = size, .is_func = is_func }) }
+    set_symbols(cg, symbols)
+}
+
+fn append_undefined_symbol(cg: &mut CodeGen, name_start: u32, name_len: u32) {
+    push_symbol(cg, name_start, name_len, 0, 0, 0, 0)
+}
+
+fn set_symbol_size(cg: &mut CodeGen, index: usize, size: u64) {
+    let symbols = symbols_of(&cg.*)
+    let sym = list.read_at[Symbol](symbols.data, index)
+    let updated = Symbol{
+        .name_start = sym.name_start,
+        .name_len = sym.name_len,
+        .section_idx = sym.section_idx,
+        .value = sym.value,
+        .size = size,
+        .is_func = sym.is_func,
+    }
+    list.write_at[Symbol](symbols.data, index, updated)
+}
+
+fn push_reloc(cg: &mut CodeGen, section_idx: u32, offset: u64, name_start: u32, name_len: u32, kind: u8, addend: i64) {
+    mut relocs = relocs_of(&cg.*)
+    { let _ = list.append(&mut relocs, Reloc{ .section_idx = section_idx, .offset = offset, .name_start = name_start, .name_len = name_len, .kind = kind, .addend = addend }) }
+    set_relocs(cg, relocs)
+}
+
+// Record a relocation site in .text at the current end of the text buffer.
+fn reloc_text(cg: &mut CodeGen, name_start: u32, name_len: u32, kind: u8, addend: i64) {
+    push_reloc(cg, section_text, cg.text_len as u64, name_start, name_len, kind, addend)
+}
+
+// Record a relocation site in .data at the given offset.
+fn reloc_data(cg: &mut CodeGen, offset: u64, name_start: u32, name_len: u32, kind: u8, addend: i64) {
+    push_reloc(cg, section_data, offset, name_start, name_len, kind, addend)
+}
+
+fn symbol_name_equals(cg: &CodeGen, sym: Symbol, name_start: u32, name_len: u32) -> bool {
+    if sym.name_len != name_len { return false }
+    mut i: u32 = 0
+    while i < name_len {
+        if name_byte(&cg.*, sym.name_start + i) != name_byte(&cg.*, name_start + i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn has_symbol_named(cg: &CodeGen, name_start: u32, name_len: u32) -> bool {
+    let symbols = symbols_of(cg)
+    let syms = symbols
+    mut i: usize = 0
+    while i < syms.len {
+        let sym = list.read_at[Symbol](syms.data, i)
+        if symbol_name_equals(&cg.*, sym, name_start, name_len) { return true }
+        i += 1 as usize
+    }
+    return false
+}
+
+// Every relocation target needs a symbol table entry: defined symbols are
+// already present, external helpers (wfr_std_alloc) get an undefined one.
+fn ensure_reloc_symbols(cg: &mut CodeGen) {
+    let relocs = relocs_of(&cg.*)
+    mut i: usize = 0
+    while i < relocs.len {
+        let rel = list.read_at[Reloc](relocs.data, i)
+        if !has_symbol_named(&cg.*, rel.name_start, rel.name_len) {
+            append_undefined_symbol(cg, rel.name_start, rel.name_len)
+        }
+        i += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IR access
+// ---------------------------------------------------------------------------
+
+fn function_at(mod: &ir.IrModule, func_idx: usize) -> ir.Function {
+    let funcs = ir.funcs_of(mod)
+    if func_idx >= funcs.len { unreachable }
+    return list.read_at[ir.Function](funcs.data, func_idx)
+}
+
+fn blocks_of(func: ir.Function) -> list.List[ir.Block] {
+    return list.List[ir.Block]{ .data = func.blocks_data, .len = func.blocks_len, .capacity = func.blocks_capacity }
+}
+
+fn instructions_of(func: ir.Function) -> list.List[ir.Instruction] {
+    return list.List[ir.Instruction]{ .data = func.insts_data, .len = func.insts_len, .capacity = func.insts_capacity }
+}
+
+fn instruction_at(func: ir.Function, index: usize) -> ir.Instruction {
+    return list.read_at[ir.Instruction](func.insts_data, index)
+}
+
+fn operand(func: ir.Function, inst: ir.Instruction, index: usize) -> u32 {
+    let base = func.ops_data + inst.ops_start as usize * (@sizeOf(u32) as usize)
+    return list.read_at[u32](base, index)
+}
+
+fn is_linux(mod: &ir.IrModule) -> bool {
+    return mod.target == ir.linux_target()
+}
+
+fn type_at(mod: &ir.IrModule, type_idx: u32) -> ir.IrType {
+    return ir.type_at(mod, ir.TypeIdx{ .value = type_idx })
+}
+
+// ---------------------------------------------------------------------------
+// Value slots
+// ---------------------------------------------------------------------------
+
+fn value_off(cg: &CodeGen, value: u32) -> i32 {
+    let offsets = value_offsets_of(cg)
+    if value as usize >= offsets.len { unreachable }
+    let off = list.read_at[i32](offsets.data, value as usize)
+    if off == 0 { unreachable }
+    return off
+}
+
+// Like value_off, but 0 (never a real offset) signals "no slot".
+fn value_off_or_zero(cg: &CodeGen, value: u32) -> i32 {
+    let offsets = value_offsets_of(cg)
+    if value as usize >= offsets.len { return 0 }
+    return list.read_at[i32](offsets.data, value as usize)
+}
+
+fn alloca_offset(cg: &CodeGen, inst_idx: u32) -> i32 {
+    let offsets = alloca_offsets_of(cg)
+    if inst_idx as usize >= offsets.len { unreachable }
+    let off = list.read_at[i32](offsets.data, inst_idx as usize)
+    if off == 1 { unreachable }
+    return off
+}
+
+fn alloca_slot_count(func: ir.Function, inst: ir.Instruction) -> u32 {
+    let size: u32 = if inst.ops_len == 0 { 8 as u32 } else { operand(func, inst, 0) }
+    return (size + (7 as u32)) / (8 as u32)
+}
+
+// Assign every parameter and SSA value a negative frame offset and return the
+// aligned frame size. Parameters come first, then one slot per producing
+// instruction (an alloca also reserves its data area above the pointer slot).
+fn assign_frame(cg: &mut CodeGen, func: ir.Function) -> u32 {
+    let insts = instructions_of(func)
+    mut offsets = list.new[i32]()
+    mut allocas = list.new[i32]()
+    mut value_slots: u32 = func.param_count
+    mut alloca_data_slots: u32 = 0
+    mut offset: i32 = 0
+    mut i: u32 = 0
+    while i < func.param_count {
+        offset = offset - 8
+        { let _ = list.append(&mut offsets, offset) }
+        i += 1
+    }
+    i = 0
+    while i < insts.len as u32 {
+        let inst = list.read_at[ir.Instruction](insts.data, i as usize)
+        if inst.opcode == ir.alloca_opcode() {
+            let slots = alloca_slot_count(func, inst)
+            alloca_data_slots += slots
+            value_slots += 1
+            offset = offset - ((slots * 8) as i32)
+            let data_off = offset
+            offset = offset - 8
+            { let _ = list.append(&mut offsets, offset) }
+            { let _ = list.append(&mut allocas, data_off) }
+        } else if ir.produces_value(inst.opcode) {
+            value_slots += 1
+            offset = offset - 8
+            { let _ = list.append(&mut offsets, offset) }
+            { let _ = list.append(&mut allocas, 1) }
+        } else {
+            { let _ = list.append(&mut offsets, 0) }
+            { let _ = list.append(&mut allocas, 1) }
+        }
+        i += 1
+    }
+    set_value_offsets(cg, offsets)
+    set_alloca_offsets(cg, allocas)
+    let raw_size: u32 = 32 + (value_slots + alloca_data_slots) * 8
+    // Align to 16 then add 8: RSP is 8 mod 16 after push rbp, and calls need
+    // RSP 0 mod 16.
+    return ((raw_size + 7) / 16) * 16 + 8
+}
+
+// ---------------------------------------------------------------------------
+// Register tables (the seed's register assignment, as byte helpers)
+// ---------------------------------------------------------------------------
+
+// SysV: RDI, RSI, RDX, RCX, R8, R9.
+fn sysv_arg_rex(index: u32) -> u8 {
+    if index >= 4 { return 0x4c }
+    return 0x48
+}
+
+fn sysv_arg_modrm(index: u32) -> u8 {
+    if index == 0 { return 0xbd }
+    if index == 1 { return 0xb5 }
+    if index == 2 { return 0x95 }
+    if index == 3 { return 0x8d }
+    if index == 4 { return 0x85 }
+    return 0x8d
+}
+
+// Win64: RCX, RDX, R8, R9.
+fn win64_arg_rex(index: u32) -> u8 {
+    if index >= 2 { return 0x4c }
+    return 0x48
+}
+
+fn win64_arg_modrm(index: u32) -> u8 {
+    if index == 0 { return 0x8d }
+    if index == 1 { return 0x95 }
+    if index == 2 { return 0x85 }
+    return 0x8d
+}
+
+// ---------------------------------------------------------------------------
+// Common instruction shapes
+// ---------------------------------------------------------------------------
+
+fn load_rax(cg: &mut CodeGen, off: i32) {
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x8b)
+    emit_byte(cg, 0x85)
+    emit_i32(cg, off)
+}
+
+fn store_rax(cg: &mut CodeGen, off: i32) {
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x89)
+    emit_byte(cg, 0x85)
+    emit_i32(cg, off)
+}
+
+fn load_xmm0(cg: &mut CodeGen, prefix: u8, off: i32) {
+    emit_byte(cg, prefix)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0x10)
+    emit_byte(cg, 0x85)
+    emit_i32(cg, off)
+}
+
+fn store_xmm0(cg: &mut CodeGen, prefix: u8, off: i32) {
+    emit_byte(cg, prefix)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0x11)
+    emit_byte(cg, 0x85)
+    emit_i32(cg, off)
+}
+
+fn is_signed_type(mod: &ir.IrModule, type_idx: u32) -> bool {
+    let t = type_at(mod, type_idx)
+    if t.kind != ir.int_type_kind() { return false }
+    return t.signed != 0
+}
+
+fn int_binop_bytes(opcode: u8) -> u8 {
+    if opcode == ir.add_opcode() { return 0x03 }
+    if opcode == ir.sub_opcode() { return 0x2b }
+    if opcode == ir.and_opcode() { return 0x23 }
+    if opcode == ir.or_opcode() { return 0x0b }
+    if opcode == ir.xor_opcode() { return 0x33 }
+    return 0
+}
+
+fn icmp_setcc(opcode: u8) -> u8 {
+    if opcode == ir.icmp_eq_opcode() { return 0x94 }
+    if opcode == ir.icmp_ne_opcode() { return 0x95 }
+    if opcode == ir.icmp_slt_opcode() { return 0x9c }
+    if opcode == ir.icmp_sle_opcode() { return 0x9e }
+    if opcode == ir.icmp_sgt_opcode() { return 0x9f }
+    if opcode == ir.icmp_sge_opcode() { return 0x9d }
+    if opcode == ir.icmp_ult_opcode() { return 0x92 }
+    if opcode == ir.icmp_ule_opcode() { return 0x96 }
+    if opcode == ir.icmp_ugt_opcode() { return 0x97 }
+    return 0x93
+}
+
+fn is_int_binop(opcode: u8) -> bool {
+    return opcode == ir.add_opcode() || opcode == ir.sub_opcode() || opcode == ir.mul_opcode() || opcode == ir.and_opcode() || opcode == ir.or_opcode() || opcode == ir.xor_opcode()
+}
+
+fn is_divrem(opcode: u8) -> bool {
+    return opcode == ir.sdiv_opcode() || opcode == ir.udiv_opcode() || opcode == ir.srem_opcode() || opcode == ir.urem_opcode()
+}
+
+fn is_shift(opcode: u8) -> bool {
+    return opcode == ir.shl_opcode() || opcode == ir.shr_opcode()
+}
+
+fn is_icmp(opcode: u8) -> bool {
+    return opcode >= ir.icmp_eq_opcode() && opcode <= ir.icmp_uge_opcode()
+}
+
+// ---------------------------------------------------------------------------
+// Type-directed memory access
+// ---------------------------------------------------------------------------
+
+// Load [rax] into rax at the pointee's integer width. Narrow integers live
+// extended in SSA slots; non-integer values keep the eight-byte slot access.
+fn emit_load_memory(cg: &mut CodeGen, mod: &ir.IrModule, type_idx: u32) {
+    let t = type_at(mod, type_idx)
+    if t.kind != ir.int_type_kind() {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x00)
+        return
+    }
+    if t.bits == 8 {
+        if t.signed != 0 {
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x0f)
+            emit_byte(cg, 0xbe)
+        } else {
+            emit_byte(cg, 0x0f)
+            emit_byte(cg, 0xb6)
+        }
+        emit_byte(cg, 0x00)
+    } else if t.bits == 16 {
+        if t.signed != 0 {
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x0f)
+            emit_byte(cg, 0xbf)
+        } else {
+            emit_byte(cg, 0x0f)
+            emit_byte(cg, 0xb7)
+        }
+        emit_byte(cg, 0x00)
+    } else if t.bits == 32 {
+        if t.signed != 0 {
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x63)
+        } else {
+            emit_byte(cg, 0x8b)
+        }
+        emit_byte(cg, 0x00)
+    } else if t.bits == 64 {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x00)
+    } else {
+        fail(cg, status_unsupported_int_width_value)
+    }
+}
+
+// Store rdx to [rax] at the instruction's integer width.
+fn emit_store_memory(cg: &mut CodeGen, mod: &ir.IrModule, type_idx: u32) {
+    let t = type_at(mod, type_idx)
+    if t.kind != ir.int_type_kind() {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x89)
+        emit_byte(cg, 0x10)
+        return
+    }
+    if t.bits == 8 {
+        emit_byte(cg, 0x88)
+        emit_byte(cg, 0x10)
+    } else if t.bits == 16 {
+        emit_byte(cg, 0x66)
+        emit_byte(cg, 0x89)
+        emit_byte(cg, 0x10)
+    } else if t.bits == 32 {
+        emit_byte(cg, 0x89)
+        emit_byte(cg, 0x10)
+    } else if t.bits == 64 {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x89)
+        emit_byte(cg, 0x10)
+    } else {
+        fail(cg, status_unsupported_int_width_value)
+    }
+}
+
+fn float_prefix(bits: u32) -> u8 {
+    if bits == 64 { return 0xf2 }
+    if bits == 32 { return 0xf3 }
+    return 0
+}
+
+// Save a C return value into the 64-bit slot representation: narrow integer
+// returns arrive in AL/AX/EAX and are extended per their signedness.
+fn store_extern_result(cg: &mut CodeGen, mod: &ir.IrModule, type_idx: u32, off: i32) {
+    let t = type_at(mod, type_idx)
+    if t.kind == ir.float_type_kind() {
+        let prefix = float_prefix(t.bits)
+        if prefix == 0 {
+            fail(cg, status_unsupported_opcode_value)
+            return
+        }
+        store_xmm0(cg, prefix, off)
+        return
+    }
+    if t.kind == ir.int_type_kind() {
+        if t.bits < 64 {
+            if t.signed != 0 {
+                if t.bits == 8 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xbe)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 16 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xbf)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 32 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x63)
+                    emit_byte(cg, 0xc0)
+                } else {
+                    fail(cg, status_unsupported_int_width_value)
+                    return
+                }
+            } else {
+                if t.bits == 8 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xb6)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 16 {
+                    emit_byte(cg, 0x48)
+                    emit_byte(cg, 0x0f)
+                    emit_byte(cg, 0xb7)
+                    emit_byte(cg, 0xc0)
+                } else if t.bits == 32 {
+                    emit_byte(cg, 0x89)
+                    emit_byte(cg, 0xc0)
+                } else {
+                    fail(cg, status_unsupported_int_width_value)
+                    return
+                }
+            }
+        }
+        store_rax(cg, off)
+        return
+    }
+    if t.kind == ir.bool_type_kind() {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x0f)
+        emit_byte(cg, 0xb6)
+        emit_byte(cg, 0xc0)
+        store_rax(cg, off)
+        return
+    }
+    store_rax(cg, off)
+}
+
+// ---------------------------------------------------------------------------
+// Calls
+// ---------------------------------------------------------------------------
+
+// Shared call preamble: reserve shadow space + stack argument space and
+// marshal args into registers/stack. Returns the bytes reserved.
+fn emit_call_setup(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, first_arg: u32, arg_count: u32) -> u32 {
+    if is_linux(mod) {
+        let num_reg_args: u32 = if arg_count < 6 { arg_count } else { 6 as u32 }
+        let num_stack_args: u32 = if arg_count > 6 { arg_count - (6 as u32) } else { 0 as u32 }
+        mut extra_stack: u32 = 0
+        if num_stack_args > 0 {
+            extra_stack = num_stack_args * (8 as u32)
+            if extra_stack % (16 as u32) != 0 { extra_stack += 8 as u32 }
+        }
+        if extra_stack > 0 {
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x81)
+            emit_byte(cg, 0xec)
+            emit_i32(cg, extra_stack as i32)
+        }
+        mut i: u32 = 0
+        while i < num_reg_args {
+            let arg_off = value_off(&cg.*, operand(func, inst, (first_arg + i) as usize))
+            emit_byte(cg, sysv_arg_rex(i))
+            emit_byte(cg, 0x8b)
+            emit_byte(cg, sysv_arg_modrm(i))
+            emit_i32(cg, arg_off)
+            i += 1
+        }
+        mut j: u32 = arg_count
+        while j > 6 {
+            j -= 1
+            let arg_off = value_off(&cg.*, operand(func, inst, (first_arg + j) as usize))
+            let stack_pos: i32 = ((j - (6 as u32)) * (8 as u32)) as i32
+            load_rax(cg, arg_off)
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x89)
+            emit_byte(cg, 0x84)
+            emit_byte(cg, 0x24)
+            emit_i32(cg, stack_pos)
+        }
+        return extra_stack
+    }
+
+    let num_reg_args: u32 = if arg_count < 4 { arg_count } else { 4 as u32 }
+    let num_stack_args: u32 = if arg_count > 4 { arg_count - (4 as u32) } else { 0 as u32 }
+    mut extra_stack: u32 = 32
+    if num_stack_args > 0 {
+        extra_stack += num_stack_args * (8 as u32)
+        if extra_stack % (16 as u32) != 0 { extra_stack += 8 as u32 }
+    }
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x81)
+    emit_byte(cg, 0xec)
+    emit_i32(cg, extra_stack as i32)
+
+    mut i: u32 = 0
+    while i < num_reg_args {
+        let arg_off = value_off(&cg.*, operand(func, inst, (first_arg + i) as usize))
+        emit_byte(cg, win64_arg_rex(i))
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, win64_arg_modrm(i))
+        emit_i32(cg, arg_off)
+        i += 1
+    }
+    mut j: u32 = arg_count
+    while j > 4 {
+        j -= 1
+        let arg_off = value_off(&cg.*, operand(func, inst, (first_arg + j) as usize))
+        let stack_pos: i32 = (32 as i32) + ((j - (4 as u32)) * (8 as u32)) as i32
+        load_rax(cg, arg_off)
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x89)
+        emit_byte(cg, 0x84)
+        emit_byte(cg, 0x24)
+        emit_i32(cg, stack_pos)
+    }
+    return extra_stack
+}
+
+fn emit_stack_release(cg: &mut CodeGen, extra_stack: u32) {
+    if extra_stack == 0 { return }
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x81)
+    emit_byte(cg, 0xc4)
+    emit_i32(cg, extra_stack as i32)
+}
+
+// ---------------------------------------------------------------------------
+// Instruction emission
+// ---------------------------------------------------------------------------
+
+fn emit_iconst(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let lo = operand(func, inst, 0) as u64
+    let hi = operand(func, inst, 1) as u64
+    let bits = hi * half + lo
+    let r = value_off(&cg.*, value_idx)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0xb8)
+    emit_i64(cg, bits as i64)
+    store_rax(cg, r)
+}
+
+fn emit_int_binop(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32, opcode: u8) {
+    let r = value_off(&cg.*, value_idx)
+    let a = value_off(&cg.*, operand(func, inst, 0))
+    let b = value_off(&cg.*, operand(func, inst, 1))
+    load_rax(cg, a)
+    if opcode == ir.mul_opcode() {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x0f)
+        emit_byte(cg, 0xaf)
+    } else {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, int_binop_bytes(opcode))
+    }
+    emit_byte(cg, 0x85)
+    emit_i32(cg, b)
+    store_rax(cg, r)
+}
+
+fn div_modrm(signed: bool) -> u8 {
+    if signed { return 0xbd }
+    return 0xb5
+}
+
+fn div_result_modrm(rem: bool) -> u8 {
+    if rem { return 0x95 }
+    return 0x85
+}
+
+fn emit_divrem(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32, opcode: u8) {
+    let r = value_off(&cg.*, value_idx)
+    let a = value_off(&cg.*, operand(func, inst, 0))
+    let b = value_off(&cg.*, operand(func, inst, 1))
+    let signed = opcode == ir.sdiv_opcode() || opcode == ir.srem_opcode()
+    let rem = opcode == ir.srem_opcode() || opcode == ir.urem_opcode()
+    load_rax(cg, a)
+    if signed {
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x99)
+    } else {
+        emit_byte(cg, 0x31)
+        emit_byte(cg, 0xd2)
+    }
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0xf7)
+    emit_byte(cg, div_modrm(signed))
+    emit_i32(cg, b)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x89)
+    emit_byte(cg, div_result_modrm(rem))
+    emit_i32(cg, r)
+}
+
+fn shift_mnemonic(mod: &ir.IrModule, type_idx: u32, opcode: u8) -> u8 {
+    if opcode == ir.shl_opcode() { return 0xe3 }
+    if is_signed_type(mod, type_idx) { return 0xef }
+    return 0xc1
+}
+
+fn emit_shift(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32, opcode: u8) {
+    let r = value_off(&cg.*, value_idx)
+    let a = value_off(&cg.*, operand(func, inst, 0))
+    let b = value_off(&cg.*, operand(func, inst, 1))
+    load_rax(cg, a)
+    // mov cl, byte [rbp + b]
+    emit_byte(cg, 0x8a)
+    emit_byte(cg, 0x4d)
+    emit_i32(cg, b)
+    let mnemonic = shift_mnemonic(mod, inst.type_idx, opcode)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, mnemonic)
+    store_rax(cg, r)
+}
+
+fn emit_icmp(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32, opcode: u8) {
+    let r = value_off(&cg.*, value_idx)
+    let a = value_off(&cg.*, operand(func, inst, 0))
+    let b = value_off(&cg.*, operand(func, inst, 1))
+    load_rax(cg, a)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x3b)
+    emit_byte(cg, 0x85)
+    emit_i32(cg, b)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, icmp_setcc(opcode))
+    emit_byte(cg, 0xc0)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0xb6)
+    emit_byte(cg, 0xc0)
+    store_rax(cg, r)
+}
+
+fn emit_alloca(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let r = value_off(&cg.*, value_idx)
+    let data_off = alloca_offset(&cg.*, value_idx - cg.param_count)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x8d)
+    emit_byte(cg, 0x85)
+    emit_i32(cg, data_off)
+    store_rax(cg, r)
+}
+
+fn emit_load(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let r = value_off(&cg.*, value_idx)
+    let ptr = value_off(&cg.*, operand(func, inst, 0))
+    load_rax(cg, ptr)
+    emit_load_memory(cg, mod, inst.type_idx)
+    store_rax(cg, r)
+}
+
+fn emit_store(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction) {
+    let ptr = value_off(&cg.*, operand(func, inst, 0))
+    let val = value_off(&cg.*, operand(func, inst, 1))
+    load_rax(cg, ptr)
+    // mov rdx, [rbp + val]
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x8b)
+    emit_byte(cg, 0x95)
+    emit_i32(cg, val)
+    emit_store_memory(cg, mod, inst.type_idx)
+}
+
+fn emit_ptr_add(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let r = value_off(&cg.*, value_idx)
+    let a = value_off(&cg.*, operand(func, inst, 0))
+    let b = value_off(&cg.*, operand(func, inst, 1))
+    load_rax(cg, a)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x03)
+    emit_byte(cg, 0x85)
+    emit_i32(cg, b)
+    store_rax(cg, r)
+}
+
+fn emit_malloc(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let r = value_off(&cg.*, value_idx)
+    let extra_stack = emit_call_setup(cg, mod, func, inst, 0, 1)
+    emit_byte(cg, 0xe8)
+    let symbol = "wfr_std_alloc"
+    let name_start = intern_name(cg, symbol)
+    reloc_text(cg, name_start, symbol.len as u32, reloc_pc32, -4)
+    emit_i32(cg, 0)
+    emit_stack_release(cg, extra_stack)
+    store_rax(cg, r)
+}
+
+fn emit_call(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let target = function_at(mod, operand(func, inst, 0) as usize)
+    let name = ir.string_bytes(mod, target.name_start, target.name_len)
+    let extra_stack = emit_call_setup(cg, mod, func, inst, 1, inst.ops_len - 1)
+    emit_byte(cg, 0xe8)
+    let name_start = intern_func_name(cg, name)
+    reloc_text(cg, name_start, (name.len as u32) + 1, reloc_pc32, -4)
+    emit_i32(cg, 0)
+    emit_stack_release(cg, extra_stack)
+    if ir.produces_value(inst.opcode) {
+        store_rax(cg, value_off(&cg.*, value_idx))
+    }
+}
+
+fn emit_extern_call(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let externs = ir.externs_of(mod)
+    let ext_index = operand(func, inst, 0) as usize
+    if ext_index >= externs.len { unreachable }
+    let ext = list.read_at[ir.Extern](externs.data, ext_index)
+    let name = ir.string_bytes(mod, ext.name_start, ext.name_len)
+    let extra_stack = emit_call_setup(cg, mod, func, inst, 1, inst.ops_len - 1)
+    emit_byte(cg, 0xe8)
+    let name_start = intern_name(cg, name)
+    reloc_text(cg, name_start, name.len as u32, reloc_pc32, -4)
+    emit_i32(cg, 0)
+    emit_stack_release(cg, extra_stack)
+    if ir.produces_value(inst.opcode) {
+        store_extern_result(cg, mod, inst.type_idx, value_off(&cg.*, value_idx))
+    }
+}
+
+fn emit_call_ptr(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let callee_off = value_off(&cg.*, operand(func, inst, 0))
+    let visible_arg_count: u32 = if inst.ops_len > 1 { inst.ops_len - 1 } else { 0 as u32 }
+    let total_arg_count: u32 = visible_arg_count + 1
+
+    if is_linux(mod) {
+        let num_stack_args_total: u32 = if total_arg_count > 6 { total_arg_count - (6 as u32) } else { 0 as u32 }
+        mut extra_stack: u32 = 0
+        if num_stack_args_total > 0 {
+            extra_stack = num_stack_args_total * (8 as u32)
+            if extra_stack % (16 as u32) != 0 { extra_stack += 8 as u32 }
+        }
+        if extra_stack > 0 {
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x81)
+            emit_byte(cg, 0xec)
+            emit_i32(cg, extra_stack as i32)
+        }
+        // mov r10, [rbp + callee_off]
+        emit_byte(cg, 0x4c)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x95)
+        emit_i32(cg, callee_off)
+        // Stack args first.
+        mut i: u32 = 0
+        while i < visible_arg_count {
+            let arg_slot = i + 1
+            if arg_slot >= 6 {
+                let stack_pos: i32 = ((arg_slot - (6 as u32)) * (8 as u32)) as i32
+                let arg_off = value_off(&cg.*, operand(func, inst, (1 + i) as usize))
+                load_rax(cg, arg_off)
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x89)
+                emit_byte(cg, 0x84)
+                emit_byte(cg, 0x24)
+                emit_i32(cg, stack_pos)
+            }
+            i += 1
+        }
+        // Hidden env as argument 0: mov rdi, [r10 + 8].
+        emit_byte(cg, 0x49)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x7a)
+        emit_byte(cg, 0x08)
+        // Visible args in register slots 1..5.
+        i = 0
+        while i < visible_arg_count {
+            let arg_slot = i + 1
+            if arg_slot < 6 {
+                let arg_off = value_off(&cg.*, operand(func, inst, (1 + i) as usize))
+                emit_byte(cg, sysv_arg_rex(arg_slot))
+                emit_byte(cg, 0x8b)
+                emit_byte(cg, sysv_arg_modrm(arg_slot))
+                emit_i32(cg, arg_off)
+            }
+            i += 1
+        }
+        // Callee address last, then call.
+        emit_byte(cg, 0x49)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x42)
+        emit_byte(cg, 0x00)
+        emit_byte(cg, 0xff)
+        emit_byte(cg, 0xd0)
+        emit_stack_release(cg, extra_stack)
+    } else {
+        let num_stack_args_total: u32 = if total_arg_count > 4 { total_arg_count - (4 as u32) } else { 0 as u32 }
+        mut extra_stack: u32 = 32
+        if num_stack_args_total > 0 {
+            extra_stack += num_stack_args_total * 8
+            if extra_stack % (16 as u32) != 0 { extra_stack += 8 as u32 }
+        }
+        emit_byte(cg, 0x48)
+        emit_byte(cg, 0x81)
+        emit_byte(cg, 0xec)
+        emit_i32(cg, extra_stack as i32)
+        // mov r10, [rbp + callee_off]
+        emit_byte(cg, 0x4c)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x95)
+        emit_i32(cg, callee_off)
+        // Stack args first.
+        mut i: u32 = 0
+        while i < visible_arg_count {
+            let arg_slot = i + 1
+            if arg_slot >= 4 {
+                let stack_pos: i32 = (32 as i32) + ((arg_slot - (4 as u32)) * (8 as u32)) as i32
+                let arg_off = value_off(&cg.*, operand(func, inst, (1 + i) as usize))
+                load_rax(cg, arg_off)
+                emit_byte(cg, 0x48)
+                emit_byte(cg, 0x89)
+                emit_byte(cg, 0x84)
+                emit_byte(cg, 0x24)
+                emit_i32(cg, stack_pos)
+            }
+            i += 1
+        }
+        // Hidden env as argument 0: mov rcx, [r10 + 8].
+        emit_byte(cg, 0x49)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x4a)
+        emit_byte(cg, 0x08)
+        // Visible args in register slots.
+        i = 0
+        while i < visible_arg_count {
+            let arg_slot = i + 1
+            if arg_slot < 4 {
+                let arg_off = value_off(&cg.*, operand(func, inst, (1 + i) as usize))
+                emit_byte(cg, win64_arg_rex(arg_slot))
+                emit_byte(cg, 0x8b)
+                emit_byte(cg, win64_arg_modrm(arg_slot))
+                emit_i32(cg, arg_off)
+            }
+            i += 1
+        }
+        // Callee address last, then call.
+        emit_byte(cg, 0x49)
+        emit_byte(cg, 0x8b)
+        emit_byte(cg, 0x42)
+        emit_byte(cg, 0x00)
+        emit_byte(cg, 0xff)
+        emit_byte(cg, 0xd0)
+        emit_stack_release(cg, extra_stack)
+    }
+    if ir.produces_value(inst.opcode) {
+        store_rax(cg, value_off(&cg.*, value_idx))
+    }
+}
+
+fn emit_global_addr(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let r = value_off(&cg.*, value_idx)
+    let globals = ir.globals_of(mod)
+    let index = operand(func, inst, 0) as usize
+    if index >= globals.len { unreachable }
+    let global = list.read_at[ir.Global](globals.data, index)
+    let name = ir.string_bytes(mod, global.name_start, global.name_len)
+    // lea rax, [rip + name]
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x8d)
+    emit_byte(cg, 0x05)
+    let name_start = intern_name(cg, name)
+    reloc_text(cg, name_start, name.len as u32, reloc_pc32, -4)
+    emit_i32(cg, 0)
+    store_rax(cg, r)
+}
+
+fn emit_func_addr(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    let r = value_off(&cg.*, value_idx)
+    let target = function_at(mod, operand(func, inst, 0) as usize)
+    let name = ir.string_bytes(mod, target.name_start, target.name_len)
+    // lea rax, [rip + _name]
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x8d)
+    emit_byte(cg, 0x05)
+    let name_start = intern_func_name(cg, name)
+    reloc_text(cg, name_start, (name.len as u32) + 1, reloc_pc32, -4)
+    emit_i32(cg, 0)
+    store_rax(cg, r)
+}
+
+fn emit_instruction(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.Instruction, value_idx: u32) {
+    if cg.status != status_ok_value { return }
+    let opcode = inst.opcode
+    if opcode == ir.iconst_opcode() {
+        emit_iconst(cg, func, inst, value_idx)
+        return
+    }    if is_int_binop(opcode) {
+        emit_int_binop(cg, func, inst, value_idx, opcode)
+        return
+    }
+    if is_divrem(opcode) {
+        emit_divrem(cg, func, inst, value_idx, opcode)
+        return
+    }
+    if is_shift(opcode) {
+        emit_shift(cg, mod, func, inst, value_idx, opcode)
+        return
+    }
+    if is_icmp(opcode) {
+        emit_icmp(cg, func, inst, value_idx, opcode)
+        return
+    }
+    if opcode == ir.alloca_opcode() {
+        emit_alloca(cg, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.load_opcode() {
+        emit_load(cg, mod, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.store_opcode() {
+        emit_store(cg, mod, func, inst)
+        return
+    }
+    if opcode == ir.ptr_add_opcode() {
+        emit_ptr_add(cg, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.malloc_opcode() {
+        emit_malloc(cg, mod, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.call_opcode() {
+        emit_call(cg, mod, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.extern_call_opcode() {
+        emit_extern_call(cg, mod, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.call_ptr_opcode() {
+        emit_call_ptr(cg, mod, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.global_addr_opcode() {
+        emit_global_addr(cg, mod, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.func_addr_opcode() {
+        emit_func_addr(cg, mod, func, inst, value_idx)
+        return
+    }
+    if opcode == ir.phi_opcode() {
+        emit_byte(cg, 0x90)
+        return
+    }
+    if opcode == ir.trap_opcode() {
+        emit_byte(cg, 0xcc)
+        return
+    }
+    fail(cg, status_unsupported_opcode_value)
+}
+
+// ---------------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------------
+
+fn push_branch_patch(cg: &mut CodeGen, site: u32, target: u32) {
+    mut patches = branch_patches_of(&cg.*)
+    { let _ = list.append(&mut patches, BranchPatch{ .site = site, .target = target }) }
+    set_branch_patches(cg, patches)
+}
+
+fn push_block_offset(cg: &mut CodeGen, value: u32) {
+    mut offsets = block_offsets_of(&cg.*)
+    { let _ = list.append(&mut offsets, value) }
+    set_block_offsets(cg, offsets)
+}
+
+// Copy every phi incoming value for `from_block` into the phi's frame slot.
+fn emit_phi_resolution(cg: &mut CodeGen, func: ir.Function, from_block: u32, to_block: u32) {
+    let blocks = blocks_of(func)
+    if to_block as usize >= blocks.len { return }
+    let target = list.read_at[ir.Block](blocks.data, to_block as usize)
+    let start = target.first_inst
+    mut rel: u32 = 0
+    while rel < target.inst_count {
+        let inst = instruction_at(func, start as usize + rel as usize)
+        if inst.opcode != ir.phi_opcode() { break }
+        let value_idx = cg.param_count + start + rel
+        let phi_off = value_off_or_zero(&cg.*, value_idx)
+        if phi_off != 0 {
+            mut incoming: u32 = ir.no_index_value()
+            mut i: usize = 0
+            while i + 1 < inst.ops_len as usize {
+                if operand(func, inst, i + 1) == from_block {
+                    incoming = operand(func, inst, i)
+                    break
+                }
+                i += 2 as usize
+            }
+            if incoming != ir.no_index_value() {
+                let inc_off = value_off_or_zero(&cg.*, incoming)
+                if inc_off != 0 {
+                    load_rax(cg, inc_off)
+                    store_rax(cg, phi_off)
+                }
+            }
+        }
+        rel += 1
+    }
+}
+
+fn emit_br(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, current_block: u32) {
+    let target = operand(func, inst, 0)
+    emit_phi_resolution(cg, func, current_block, target)
+    if target != current_block + 1 {
+        emit_byte(cg, 0xe9)
+        let site = cg.text_len as u32
+        emit_i32(cg, 0)
+        push_branch_patch(cg, site, target)
+    }
+}
+
+fn emit_cond_br(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, current_block: u32) {
+    let cond_off = value_off(&cg.*, operand(func, inst, 0))
+    let true_target = operand(func, inst, 1)
+    let false_target = operand(func, inst, 2)
+    load_rax(cg, cond_off)
+    // cmp rax, 0
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x83)
+    emit_byte(cg, 0xf8)
+    emit_byte(cg, 0x00)
+    emit_byte(cg, 0x0f)
+    emit_byte(cg, 0x85)
+    let jne_site = cg.text_len as u32
+    emit_i32(cg, 0)
+    // False path.
+    emit_phi_resolution(cg, func, current_block, false_target)
+    emit_byte(cg, 0xe9)
+    let false_site = cg.text_len as u32
+    emit_i32(cg, 0)
+    push_branch_patch(cg, false_site, false_target)
+    // True path follows the conditional jump.
+    let true_inline = cg.text_len
+    let disp: i32 = (true_inline as i64 - (jne_site as i64 + 4)) as i32
+    patch_u32(cg, jne_site as usize, disp as u32)
+    emit_phi_resolution(cg, func, current_block, true_target)
+    emit_byte(cg, 0xe9)
+    let true_site = cg.text_len as u32
+    emit_i32(cg, 0)
+    push_branch_patch(cg, true_site, true_target)
+}
+
+fn emit_control_flow(cg: &mut CodeGen, func: ir.Function, inst: ir.Instruction, current_block: u32) {
+    let opcode = inst.opcode
+    if opcode == ir.br_opcode() {
+        emit_br(cg, func, inst, current_block)
+        return
+    }
+    if opcode == ir.cond_br_opcode() {
+        emit_cond_br(cg, func, inst, current_block)
+        return
+    }
+    if opcode == ir.ret_opcode() {
+        let val_off = value_off(&cg.*, operand(func, inst, 0))
+        load_rax(cg, val_off)
+        emit_byte(cg, 0xc9)
+        emit_byte(cg, 0xc3)
+        return
+    }
+    if opcode == ir.ret_void_opcode() {
+        emit_byte(cg, 0xc9)
+        emit_byte(cg, 0xc3)
+        return
+    }
+    if opcode == ir.trap_opcode() {
+        emit_byte(cg, 0xcc)
+        return
+    }
+    fail(cg, status_unsupported_opcode_value)
+}
+
+// Resolve every pending rel32 branch now that all block offsets are known.
+fn resolve_branches(cg: &mut CodeGen) {
+    let patches = branch_patches_of(&cg.*)
+    let blocks = block_offsets_of(&cg.*)
+    mut i: usize = 0
+    while i < patches.len {
+        let bp = list.read_at[BranchPatch](patches.data, i)
+        if bp.target as usize < blocks.len {
+            let target_off = list.read_at[u32](blocks.data, bp.target as usize)
+            let disp: i32 = (target_off as i64 - (bp.site as i64 + 4)) as i32
+            patch_u32(cg, bp.site as usize, disp as u32)
+        }
+        i += 1 as usize
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Function and module emission
+// ---------------------------------------------------------------------------
+
+// Save the register-passed parameters into their frame slots.
+fn emit_register_params(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function) {
+    if is_linux(mod) {
+        mut i: u32 = 0
+        while i < func.param_count && i < 6 {
+            let off = value_off(&cg.*, i)
+            emit_byte(cg, sysv_arg_rex(i))
+            emit_byte(cg, 0x89)
+            emit_byte(cg, sysv_arg_modrm(i))
+            emit_i32(cg, off)
+            i += 1
+        }
+        return
+    }
+    mut i: u32 = 0
+    while i < func.param_count && i < 4 {
+        let off = value_off(&cg.*, i)
+        emit_byte(cg, win64_arg_rex(i))
+        emit_byte(cg, 0x89)
+        emit_byte(cg, win64_arg_modrm(i))
+        emit_i32(cg, off)
+        i += 1
+    }
+}
+
+// Copy stack-passed parameters (index >= 4 on Win64, >= 6 on SysV) into their
+// frame slots before the frame is allocated.
+fn emit_stack_params(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function) {
+    let first_stack: u32 = if is_linux(mod) { 6 as u32 } else { 4 as u32 }
+    let stack_base: u32 = if is_linux(mod) { 16 as u32 } else { 48 as u32 }
+    mut i: u32 = first_stack
+    while i < func.param_count {
+        let off = value_off(&cg.*, i)
+        let disp: u32 = stack_base + (i - first_stack) * (8 as u32)
+        if is_linux(mod) {
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x8b)
+            emit_byte(cg, 0x85)
+            emit_i32(cg, disp as i32)
+        } else {
+            emit_byte(cg, 0x48)
+            emit_byte(cg, 0x8b)
+            emit_byte(cg, 0x84)
+            emit_byte(cg, 0x24)
+            emit_i32(cg, disp as i32)
+        }
+        store_rax(cg, off)
+        i += 1
+    }
+}
+
+// sub rsp, frame_size plus the Windows guard-page probes.
+fn emit_frame_allocation(cg: &mut CodeGen, mod: &ir.IrModule, frame_size: u32) {
+    if frame_size == 0 { return }
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x81)
+    emit_byte(cg, 0xec)
+    emit_i32(cg, frame_size as i32)
+    if !is_linux(mod) && frame_size >= 4096 {
+        mut probe_offset: u32 = frame_size
+        while probe_offset > 4096 {
+            probe_offset -= 4096
+            emit_byte(cg, 0xc6)
+            emit_byte(cg, 0x84)
+            emit_byte(cg, 0x24)
+            emit_i32(cg, probe_offset as i32)
+            emit_byte(cg, 0)
+        }
+        emit_byte(cg, 0xc6)
+        emit_byte(cg, 0x84)
+        emit_byte(cg, 0x24)
+        emit_i32(cg, 0)
+        emit_byte(cg, 0)
+    }
+}
+
+fn emit_blocks(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function) {
+    let blocks = blocks_of(func)
+    mut b: usize = 0
+    while b < blocks.len {
+        let block = list.read_at[ir.Block](blocks.data, b)
+        push_block_offset(cg, cg.text_len as u32)
+        let start = block.first_inst
+        mut rel: u32 = 0
+        while rel < block.inst_count {
+            let inst = instruction_at(func, start as usize + rel as usize)
+            let is_last = rel + 1 == block.inst_count
+            let value_idx = func.param_count + start + rel
+            if is_last && ir.is_terminator(inst.opcode) {
+                emit_control_flow(cg, func, inst, b as u32)
+            } else {
+                emit_instruction(cg, mod, func, inst, value_idx)
+            }
+            rel += 1
+        }
+        b += 1
+    }
+}
+
+fn emit_function(cg: &mut CodeGen, mod: &ir.IrModule, func_index: usize) {
+    if cg.status != status_ok_value { return }
+    let func = function_at(mod, func_index)
+    cg.param_count = func.param_count
+    set_value_offsets(cg, list.new[i32]())
+    set_alloca_offsets(cg, list.new[i32]())
+    set_block_offsets(cg, list.new[u32]())
+    set_branch_patches(cg, list.new[BranchPatch]())
+
+    let name = ir.string_bytes(mod, func.name_start, func.name_len)
+    let func_start: u64 = cg.text_len as u64
+    let name_start = intern_func_name(cg, name)
+    push_symbol(cg, name_start, (name.len as u32) + 1, section_text, func_start, 0, 1)
+    let symbol_index = cg.symbols_len - 1
+
+    let frame_size = assign_frame(cg, func)
+
+    // Prologue: push rbp; mov rbp, rsp.
+    emit_byte(cg, 0x55)
+    emit_byte(cg, 0x48)
+    emit_byte(cg, 0x89)
+    emit_byte(cg, 0xe5)
+
+    emit_stack_params(cg, mod, func)
+    emit_frame_allocation(cg, mod, frame_size)
+    emit_register_params(cg, mod, func)
+
+    emit_blocks(cg, mod, func)
+    resolve_branches(cg)
+
+    // Epilogue: leave; ret.
+    emit_byte(cg, 0xc9)
+    emit_byte(cg, 0xc3)
+
+    let func_end: u64 = cg.text_len as u64
+    set_symbol_size(cg, symbol_index, func_end - func_start)
+}
+
+fn append_data_bytes(cg: &mut CodeGen, bytes: []u8) {
+    mut data = data_of(&cg.*)
+    mut i: usize = 0
+    while i < bytes.len as usize {
+        { let _ = list.append(&mut data, bytes[i]) }
+        i += 1 as usize
+    }
+    set_data(cg, data)
+}
+
+fn append_data_byte(cg: &mut CodeGen, value: u8) {
+    mut data = data_of(&cg.*)
+    { let _ = list.append(&mut data, value) }
+    set_data(cg, data)
+}
+
+fn append_data_zeroes(cg: &mut CodeGen, count: usize) {
+    mut i: usize = 0
+    while i < count {
+        append_data_byte(cg, 0)
+        i += 1 as usize
+    }
+}
+
+// Globals first so their addresses are known when referenced.
+fn emit_globals(cg: &mut CodeGen, mod: &ir.IrModule) {
+    let globals = ir.globals_of(mod)
+    mut i: usize = 0
+    while i < globals.len {
+        let global = list.read_at[ir.Global](globals.data, i)
+        let gname = ir.string_bytes(mod, global.name_start, global.name_len)
+        let data_off: u64 = cg.data_len as u64
+        if global.kind == ir.global_kind_string() {
+            let bytes = ir.string_bytes(mod, global.bytes_start, global.bytes_len)
+            append_data_bytes(cg, bytes)
+            append_data_byte(cg, 0)
+            let name_start = intern_name(cg, gname)
+            push_symbol(cg, name_start, gname.len as u32, section_data, data_off, (bytes.len as u64) + 1, 0)
+        } else if global.kind == ir.global_kind_data() {
+            let bytes = ir.string_bytes(mod, global.bytes_start, global.bytes_len)
+            append_data_bytes(cg, bytes)
+            let entries = ir.entries_of(mod)
+            mut r: usize = 0
+            while r < global.entries_len as usize {
+                let slot = global.entries_start as usize + r * 3
+                let base = entries.data + slot * (@sizeOf(u32) as usize)
+                let lo = list.read_at[u32](base, 0) as u64
+                let hi = list.read_at[u32](base, 1) as u64
+                let target = list.read_at[u32](base, 2) as usize
+                if target >= globals.len { unreachable }
+                let target_global = list.read_at[ir.Global](globals.data, target)
+                let target_name = ir.string_bytes(mod, target_global.name_start, target_global.name_len)
+                let name_start = intern_name(cg, target_name)
+                reloc_data(cg, data_off + hi * half + lo, name_start, target_name.len as u32, reloc_addr64, 0)
+                r += 1 as usize
+            }
+            let name_start = intern_name(cg, gname)
+            push_symbol(cg, name_start, gname.len as u32, section_data, data_off, bytes.len as u64, 0)
+        } else {
+            let entries = ir.entries_of(mod)
+            mut j: usize = 0
+            while j < global.entries_len as usize {
+                let entry = list.read_at[u32](entries.data, global.entries_start as usize + j)
+                let target_func = function_at(mod, entry as usize)
+                let fname = ir.string_bytes(mod, target_func.name_start, target_func.name_len)
+                let name_start = intern_func_name(cg, fname)
+                append_data_zeroes(cg, 8)
+                reloc_data(cg, data_off + (j as u64) * 8, name_start, (fname.len as u32) + 1, reloc_addr64, 0)
+                j += 1 as usize
+            }
+            let name_start = intern_name(cg, gname)
+            push_symbol(cg, name_start, gname.len as u32, section_data, data_off, (global.entries_len as u64) * 8, 0)
+        }
+        i += 1 as usize
+    }
+}
+
+fn emit_module(cg: &mut CodeGen, mod: &ir.IrModule) {
+    emit_globals(cg, mod)
+    let externs = ir.externs_of(mod)
+    mut i: usize = 0
+    while i < externs.len {
+        let ext = list.read_at[ir.Extern](externs.data, i)
+        let name = ir.string_bytes(mod, ext.name_start, ext.name_len)
+        let name_start = intern_name(cg, name)
+        append_undefined_symbol(cg, name_start, name.len as u32)
+        i += 1 as usize
+    }
+    let funcs = ir.funcs_of(mod)
+    i = 0
+    while i < funcs.len {
+        emit_function(cg, mod, i)
+        i += 1 as usize
+    }
+    ensure_reloc_symbols(cg)
+}
+
+// ---------------------------------------------------------------------------
+// Record accessors (for the parity check)
+// ---------------------------------------------------------------------------
+
+fn status_of(cg: &CodeGen) -> u8 {
+    return cg.status
+}
+
+fn text_bytes(cg: &CodeGen) -> []u8 {
+    let text = text_of(cg)
+    return mem.raw_slice[u8](text.data, text.len)
+}
+
+fn data_bytes(cg: &CodeGen) -> []u8 {
+    let data = data_of(cg)
+    return mem.raw_slice[u8](data.data, data.len)
+}
+
+fn symbol_count(cg: &CodeGen) -> usize {
+    return cg.symbols_len
+}
+
+fn symbol_at(cg: &CodeGen, index: usize) -> Symbol {
+    let symbols = symbols_of(cg)
+    if index >= symbols.len { unreachable }
+    return list.read_at[Symbol](symbols.data, index)
+}
+
+fn reloc_count(cg: &CodeGen) -> usize {
+    return cg.relocs_len
+}
+
+fn reloc_at(cg: &CodeGen, index: usize) -> Reloc {
+    let relocs = relocs_of(cg)
+    if index >= relocs.len { unreachable }
+    return list.read_at[Reloc](relocs.data, index)
+}
+
+fn reloc_kind_name(kind: u8) -> String {
+    if kind == reloc_pc32 { return "pc32" }
+    if kind == reloc_addr64 { return "addr64" }
+    return "unknown"
+}
