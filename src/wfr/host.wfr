@@ -1,0 +1,464 @@
+// wfr_abi host entry points in Wolframite: the program root of the backend
+// object that the wfc frontend links. The Zig seed keeps the C-ABI archive of
+// the same surface (libs/backend/src/host.zig); this program is its mirror.
+//
+// The frontend reaches these definitions as extern declarations spelled with
+// the R22-mangled object symbols of this entry module (module 0):
+// `___wfr_m0_wfr_abi_host_*`. Every definition is an ordinary internal
+// function, so its first ABI parameter is the hidden environment pointer; the
+// frontend's extern declarations carry that slot explicitly and pass null
+// (docs/wfr_abi.md §18).
+//
+// Linking is still the seed Ferro until the linker port: `wfr_abi_host_link_entry`
+// forwards to the host archive's `wfr_abi_host_link`.
+
+import ir
+import lib::list
+import lib::mem
+import obj_elf
+import obj_pe
+import reader
+import verify
+import x86
+
+// A borrowed byte range: {data, len}, matching the frontend's record.
+struct ByteSlice {
+    data: &u8,
+    len: usize,
+}
+
+// Caller-owned diagnostic storage, a pointer to the frontend's record:
+// {line, col, code, message_len, message[256]} = 272 bytes in C ABI layout.
+// Struct fields are 8-byte slots, so the record is written at explicit
+// offsets (see put_diagnostic), never through these fields.
+struct Diagnostic {
+    line: u32,
+    col: u32,
+    code: u32,
+    message_len: u32,
+    message: [256]u8,
+}
+
+let diagnostic_size: usize = 272
+
+// Status codes, in docs/wfr_abi.md §18 order.
+let status_ok_value: i32 = 0
+let status_invalid_argument_value: i32 = 1
+let status_invalid_handle_value: i32 = 2
+let status_out_of_memory_value: i32 = 3
+let status_malformed_ir_value: i32 = 4
+let status_verification_failed_value: i32 = 5
+let status_buffer_too_small_value: i32 = 6
+let status_object_emission_failed_value: i32 = 7
+let status_link_failed_value: i32 = 8
+
+fn status_ok() -> i32 { return status_ok_value }
+fn status_invalid_argument() -> i32 { return status_invalid_argument_value }
+fn status_invalid_handle() -> i32 { return status_invalid_handle_value }
+fn status_out_of_memory() -> i32 { return status_out_of_memory_value }
+fn status_malformed_ir() -> i32 { return status_malformed_ir_value }
+fn status_verification_failed() -> i32 { return status_verification_failed_value }
+fn status_buffer_too_small() -> i32 { return status_buffer_too_small_value }
+fn status_object_emission_failed() -> i32 { return status_object_emission_failed_value }
+fn status_link_failed() -> i32 { return status_link_failed_value }
+
+// Diagnostic codes, in the shim's order.
+let diag_syntax_value: u32 = 1
+let diag_verification_value: u32 = 2
+let diag_object_value: u32 = 3
+let diag_link_value: u32 = 4
+let diag_argument_value: u32 = 5
+let diag_memory_value: u32 = 6
+
+fn diag_syntax() -> u32 { return diag_syntax_value }
+fn diag_verification() -> u32 { return diag_verification_value }
+fn diag_object() -> u32 { return diag_object_value }
+fn diag_link() -> u32 { return diag_link_value }
+fn diag_argument() -> u32 { return diag_argument_value }
+fn diag_memory() -> u32 { return diag_memory_value }
+
+// ---------------------------------------------------------------------------
+// Module registry: one live module per handle, slots reused after destroy
+// ---------------------------------------------------------------------------
+
+let max_modules: usize = 16
+
+mut modules: [max_modules]usize = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+fn module_for(handle: u32) -> usize {
+    if handle == 0 { return 0 }
+    let index = (handle - 1) as usize
+    if index >= max_modules { return 0 }
+    return modules[index]
+}
+
+fn module_slot(module_addr: usize) -> u32 {
+    mut index: usize = 0
+    while index < max_modules {
+        if modules[index] == 0 {
+            modules[index] = module_addr
+            return (index + 1) as u32
+        }
+        index += 1 as usize
+    }
+    return 0
+}
+
+fn release_slot(handle: u32) -> bool {
+    if handle == 0 { return false }
+    let index = (handle - 1) as usize
+    if index >= max_modules { return false }
+    if modules[index] == 0 { return false }
+    { mem.free(modules[index]) }
+    modules[index] = 0
+    return true
+}
+
+// A region-owned IrModule initialized to the empty target-neutral state.
+fn allocate_module() -> usize {
+    let size = { ir.module_size() }
+    let addr = mem.alloc(size)
+    if addr == 0 { return 0 }
+    mut fresh = ir.new(ir.linux_target())
+    let src = unsafe { (&fresh) as usize }
+    if !mem.copy_bytes(addr, src, size) { return 0 }
+    return addr
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic records
+// ---------------------------------------------------------------------------
+
+fn put_diagnostic(records: &mut Diagnostic, capacity: usize, count: &mut usize, line: usize, column: usize, code: u32, message: String) {
+    let index = count.*
+    count.* = index + 1
+    if index >= capacity { return }
+    // C ABI record layout: u32 fields at 0/4/8/12, message bytes at 16.
+    let record_addr = unsafe { (records) as usize } + index * diagnostic_size
+    list.write_at[u32](record_addr, 0, line as u32)
+    list.write_at[u32](record_addr, 1, column as u32)
+    list.write_at[u32](record_addr, 2, code)
+    let length = message.len as usize
+    let copied = if length > 256 { 256 as usize } else { length }
+    list.write_at[u32](record_addr, 3, copied as u32)
+    if copied == 0 { return }
+    let source = unsafe { (&message[0]) as usize }
+    if !mem.copy_bytes(record_addr + 16, source, copied) { unreachable }
+}
+
+// ---------------------------------------------------------------------------
+// Version
+// ---------------------------------------------------------------------------
+
+fn wfr_abi_host_version() -> u32 {
+    return 1
+}
+
+// ---------------------------------------------------------------------------
+// Parse
+// ---------------------------------------------------------------------------
+
+fn wfr_abi_host_parse(source: &u8, source_len: usize, out_handle: &mut u32, diagnostics: &mut Diagnostic, diagnostic_capacity: usize, diagnostic_count: &mut usize) -> i32 {
+    diagnostic_count.* = 0
+    out_handle.* = 0
+    if source_len == 0 {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_argument(), "source must not be empty")
+        return status_invalid_argument()
+    }
+    let module_addr = allocate_module()
+    if module_addr == 0 {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_memory(), "module allocation failed")
+        return status_out_of_memory()
+    }
+    let stored = unsafe { module_addr as &mut ir.IrModule }
+    let text = mem.raw_slice[u8](unsafe { source as usize }, source_len)
+    mut diag = reader.Diagnostic{
+        .kind = 0,
+        .line = 0,
+        .column = 0,
+        .msg_data = 0,
+        .msg_len = 0,
+        .msg_capacity = 0,
+    }
+    let parsed = { reader.parse_module(stored, text, &mut diag) }
+    if !parsed {
+        let message = reader.diagnostic_message(&diag)
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, reader.diagnostic_line(&diag), reader.diagnostic_column(&diag), if reader.diagnostic_kind(&diag) == reader.verification_kind() { diag_verification() } else { diag_syntax() }, message)
+        let _ = { mem.free(module_addr) }
+        if reader.diagnostic_kind(&diag) == reader.verification_kind() {
+            return status_verification_failed()
+        }
+        return status_malformed_ir()
+    }
+    let handle = module_slot(module_addr)
+    if handle == 0 {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_memory(), "module handle registry is full")
+        let _ = { mem.free(module_addr) }
+        return status_out_of_memory()
+    }
+    out_handle.* = handle
+    return status_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Verify
+// ---------------------------------------------------------------------------
+
+fn wfr_abi_host_verify(handle: u32, diagnostics: &mut Diagnostic, diagnostic_capacity: usize, diagnostic_count: &mut usize) -> i32 {
+    diagnostic_count.* = 0
+    let module_addr = module_for(handle)
+    if module_addr == 0 { return status_invalid_handle() }
+    let stored = unsafe { module_addr as &ir.IrModule }
+    mut reports = list.new[verify.Report]()
+    mut messages = list.new[u8]()
+    let verified = { verify.verify_all(stored, &mut reports, &mut messages) }
+    if !verified {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_memory(), "verifier allocation failed")
+        return status_out_of_memory()
+    }
+    mut index: usize = 0
+    while index < reports.len {
+        let report = list.read_at[verify.Report](reports.data, index)
+        let message = verify.report_message(&messages, report)
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_verification(), message)
+        index += 1 as usize
+    }
+    if reports.len == 0 { return status_ok() }
+    return status_verification_failed()
+}
+
+// ---------------------------------------------------------------------------
+// Emit object
+// ---------------------------------------------------------------------------
+
+// The x86 emitter's symbol table carries no binding (codegen only produces
+// globals); the object model does, so each row is rebuilt with one.
+fn object_symbols(cg: &x86.CodeGen) -> list.List[obj_elf.Symbol] {
+    mut symbols = list.new[obj_elf.Symbol]()
+    let total = { x86.symbol_count(cg) }
+    let binding = { obj_elf.global_binding() }
+    mut index: usize = 0
+    while index < total {
+        let source = { x86.symbol_at(cg, index) }
+        let row = obj_elf.Symbol{
+            .name_start = source.name_start,
+            .name_len = source.name_len,
+            .section_idx = source.section_idx,
+            .value = source.value,
+            .size = source.size,
+            .binding = binding,
+            .is_func = source.is_func,
+        }
+        let src = unsafe { ((&row) as usize) }
+        { let _ = list.append_raw(&mut symbols, src) }
+        index += 1 as usize
+    }
+    return symbols
+}
+
+fn object_relocs(cg: &x86.CodeGen) -> list.List[obj_elf.Reloc] {
+    mut relocs = list.new[obj_elf.Reloc]()
+    let total = { x86.reloc_count(cg) }
+    mut index: usize = 0
+    while index < total {
+        let source = { x86.reloc_at(cg, index) }
+        let row = obj_elf.Reloc{
+            .section_idx = source.section_idx,
+            .offset = source.offset,
+            .name_start = source.name_start,
+            .name_len = source.name_len,
+            .kind = source.kind,
+            .addend = source.addend,
+        }
+        let src = unsafe { ((&row) as usize) }
+        { let _ = list.append_raw(&mut relocs, src) }
+        index += 1 as usize
+    }
+    return relocs
+}
+
+fn write_object(cg: &x86.CodeGen, mod: &ir.IrModule, out: &mut list.List[u8]) -> i32 {
+    let symbols = { object_symbols(cg) }
+    let relocs = { object_relocs(cg) }
+    let text = { x86.text_of(cg) }
+    let data = { x86.data_of(cg) }
+    let names = { x86.names_of(cg) }
+    if mod.target == ir.windows_target() {
+        let result = { obj_pe.write_object(out, &text, &data, &names, 0, &symbols, &relocs) }
+        return match result { Ok(_) => status_ok(), Err(_) => status_object_emission_failed() }
+    }
+    let result = { obj_elf.write_object(out, &text, &data, &names, 0, &symbols, &relocs) }
+    return match result { Ok(_) => status_ok(), Err(_) => status_object_emission_failed() }
+}
+
+fn wfr_abi_host_emit_object(handle: u32, output: &mut u8, output_capacity: usize, out_size: &mut usize, diagnostics: &mut Diagnostic, diagnostic_capacity: usize, diagnostic_count: &mut usize) -> i32 {
+    diagnostic_count.* = 0
+    out_size.* = 0
+    let module_addr = module_for(handle)
+    if module_addr == 0 { return status_invalid_handle() }
+    let stored = unsafe { module_addr as &ir.IrModule }
+    mut cg = x86.init()
+    { x86.emit_module(&mut cg, stored) }
+    let emit_status = { x86.status_of(&cg) }
+    if emit_status != x86.status_ok() {
+        let name = { x86.status_name(emit_status) }
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_object(), name)
+        return status_object_emission_failed()
+    }
+    mut object = list.new[u8]()
+    let written = { write_object(&cg, stored, &mut object) }
+    if written != status_ok() {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_object(), "object writer rejected the emitted module")
+        return written
+    }
+    out_size.* = object.len
+    if output_capacity < object.len {
+        return status_buffer_too_small()
+    }
+    if object.len != 0 {
+        let destination = unsafe { output as usize }
+        if !mem.copy_bytes(destination, object.data, object.len) {
+            return status_object_emission_failed()
+        }
+    }
+    return status_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Destroy
+// ---------------------------------------------------------------------------
+
+fn wfr_abi_host_destroy(handle: u32) -> i32 {
+    if !release_slot(handle) { return status_invalid_handle() }
+    return status_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Link (seed Ferro until the linker port)
+// ---------------------------------------------------------------------------
+
+extern fn wfr_abi_host_link(objects: &ByteSlice, object_count: usize, archives: &ByteSlice, archive_count: usize, output_path: &u8, output_path_len: usize, target: u32, diagnostics: &mut Diagnostic, diagnostic_capacity: usize, diagnostic_count: &mut usize) -> i32
+
+fn wfr_abi_host_link_entry(objects: &ByteSlice, object_count: usize, archives: &ByteSlice, archive_count: usize, output_path: &u8, output_path_len: usize, target: u32, diagnostics: &mut Diagnostic, diagnostic_capacity: usize, diagnostic_count: &mut usize) -> i32 {
+    return wfr_abi_host_link(objects, object_count, archives, archive_count, output_path, output_path_len, target, diagnostics, diagnostic_capacity, diagnostic_count)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// One zeroed diagnostic record in the ambient region: raw C-layout storage.
+fn test_diagnostics() -> usize {
+    let addr = mem.alloc(diagnostic_size)
+    assert(addr != 0)
+    mut index: usize = 0
+    while index < 4 {
+        list.write_at[u32](addr, index, 0)
+        index += 1 as usize
+    }
+    return addr
+}
+
+// Tests build references from raw addresses through this helper: two direct
+// `as &mut` casts in one call expression trip the borrow checker's anonymous
+// temporary tracking, while a call result does not.
+fn test_record(address: usize) -> &mut Diagnostic {
+    return unsafe { address as &mut Diagnostic }
+}
+
+fn test_output(address: usize) -> &mut u8 {
+    return unsafe { address as &mut u8 }
+}
+
+test "version and status codes match the wfr_abi contract" {
+    assert(wfr_abi_host_version() == 1)
+    assert(status_ok() == 0)
+    assert(status_buffer_too_small() == 6)
+    assert(status_link_failed() == 8)
+}
+
+test "parse verify emit and destroy use caller buffers" {
+    region work {
+        let source = "wfr_abi 1\ntarget linux_x86_64\n\ntype %t0 = i32\n\nfn @main() {\n  .return-type %t0\n  .param-count 0\n  bb0:\n    %0 = iconst 7 : %t0\n    ret %0\n}\n\n"
+        let diagnostics = test_diagnostics()
+        mut handle: u32 = 0
+        mut count: usize = 0
+        mut parsed: i32 = -1
+        let record_a = test_record(diagnostics)
+        { parsed = wfr_abi_host_parse(&source[0], source.len as usize, &mut handle, record_a, 1 as usize, &mut count) }
+        assert(parsed == status_ok())
+        assert(handle != 0)
+        assert(count == 0)
+        mut verified: i32 = -1
+        let record_b = test_record(diagnostics)
+        { verified = wfr_abi_host_verify(handle, record_b, 1 as usize, &mut count) }
+        assert(verified == status_ok())
+        mut size: usize = 0
+        mut dummy: [1]u8 = [0]
+        mut queried: i32 = -1
+        let record_c = test_record(diagnostics)
+        { queried = wfr_abi_host_emit_object(handle, &mut dummy[0], 0 as usize, &mut size, record_c, 1 as usize, &mut count) }
+        assert(queried == status_buffer_too_small())
+        assert(size > 0)
+        let buffer: usize = mem.alloc(size)
+        assert(buffer != 0)
+        mut out_size: usize = 0
+        mut out_count: usize = 0
+        mut emitted: i32 = -1
+        let record_d = test_record(diagnostics)
+        let output = test_output(buffer)
+        { emitted = wfr_abi_host_emit_object(handle, output, size, &mut out_size, record_d, 1 as usize, &mut out_count) }
+        assert(emitted == status_ok())
+        assert(out_size == size)
+        assert(wfr_abi_host_destroy(handle) == status_ok())
+        assert(wfr_abi_host_destroy(handle) == status_invalid_handle())
+    }
+}
+
+test "malformed IR reports the reader's line and column" {
+    region work {
+        let source = "wfr_abi 1\ntarget invalid\n\n"
+        let diagnostics = test_diagnostics()
+        mut handle: u32 = 0
+        mut count: usize = 0
+        let record = test_record(diagnostics)
+        let parsed = { wfr_abi_host_parse(&source[0], source.len as usize, &mut handle, record, 1 as usize, &mut count) }
+        assert(parsed == status_malformed_ir())
+        assert(handle == 0)
+        assert(count == 1)
+        assert(list.read_at[u32](diagnostics, 0) == 2)
+        assert(list.read_at[u32](diagnostics, 2) == diag_syntax())
+        assert(list.read_at[u32](diagnostics, 3) > 0)
+    }
+}
+
+test "an empty source is an invalid argument" {
+    region work {
+        let source = " "
+        let diagnostics = test_diagnostics()
+        mut handle: u32 = 0
+        mut count: usize = 0
+        let record = test_record(diagnostics)
+        let parsed = { wfr_abi_host_parse(&source[0], 0 as usize, &mut handle, record, 1 as usize, &mut count) }
+        assert(parsed == status_invalid_argument())
+        assert(handle == 0)
+        assert(count == 1)
+    }
+}
+
+test "records beyond capacity still count" {
+    region work {
+        let source = "wfr_abi 1\ntarget invalid\n\n"
+        let diagnostics = test_diagnostics()
+        mut handle: u32 = 0
+        mut count: usize = 0
+        let record = test_record(diagnostics)
+        let parsed = { wfr_abi_host_parse(&source[0], source.len as usize, &mut handle, record, 0 as usize, &mut count) }
+        assert(parsed == status_malformed_ir())
+        assert(count == 1)
+        assert(list.read_at[u32](diagnostics, 3) == 0)
+    }
+}

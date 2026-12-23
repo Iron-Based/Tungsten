@@ -335,13 +335,35 @@ pub fn writeExecutable(
     }
 }
 
+fn dupeProgramSymbolName(gpa: Allocator, object_index: usize, name: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(gpa, "{d}${s}", .{ object_index, name });
+}
+
 /// Combine Tungsten-emitted program objects into the single program view used
 /// by relocation and executable writing. Symbol values and relocation offsets
 /// are rebased into concatenated `.text` and `.data` sections; undefined
 /// symbols stay undefined so the resolver can match them with definitions
 /// from another input or the runtime.
+///
+/// Independently compiled Wolframite programs reuse compiler-generated global
+/// names (`__wfr_m0_$str_0`, module-prefixed helpers), so a definition that
+/// collides with an earlier object's definition is namespaced as
+/// `<object-index>$<name>` together with its relocations. Names referenced as
+/// undefined symbols by any object are external contract points and keep their
+/// spelling.
 fn mergeProgramObjects(gpa: Allocator, path: []const u8, objects: []const Object) !Object {
     if (objects.len == 0) return error.ObjectReadFailed;
+
+    var external_refs = std.StringHashMap(void).init(gpa);
+    defer external_refs.deinit();
+    for (objects) |*object| {
+        for (object.symbols.items) |symbol| {
+            if (symbol.section == null) try external_refs.put(symbol.name, {});
+        }
+    }
+
+    var defined_names = std.StringHashMap(void).init(gpa);
+    defer defined_names.deinit();
 
     var text_size: u64 = 0;
     var data_size: u64 = 0;
@@ -396,7 +418,21 @@ fn mergeProgramObjects(gpa: Allocator, path: []const u8, objects: []const Object
     var text_base: u64 = 0;
     var data_base: u64 = 0;
     var bss_base: u64 = 0;
-    for (objects) |*object| {
+    for (objects, 0..) |*object, object_index| {
+        var renames = std.StringHashMap([]const u8).init(gpa);
+        defer renames.deinit();
+        defer {
+            var rename_names = renames.valueIterator();
+            while (rename_names.next()) |name| gpa.free(name.*);
+        }
+        for (object.symbols.items) |symbol| {
+            if (symbol.section == null) continue;
+            if (symbol.binding != .global) continue;
+            if (!defined_names.contains(symbol.name)) continue;
+            if (external_refs.contains(symbol.name)) continue;
+            try renames.put(symbol.name, try dupeProgramSymbolName(gpa, object_index, symbol.name));
+        }
+
         const object_text = sectionContent(object, 1) orelse return error.ObjectReadFailed;
         const object_data = sectionContent(object, 2) orelse return error.ObjectReadFailed;
         @memcpy(text[@intCast(text_base)..@intCast(text_base + object_text.len)], object_text);
@@ -419,13 +455,15 @@ fn mergeProgramObjects(gpa: Allocator, path: []const u8, objects: []const Object
                     continue;
                 }
             }
+            const name = renames.get(symbol.name) orelse symbol.name;
             try merged.symbols.append(gpa, .{
-                .name = try gpa.dupe(u8, symbol.name),
+                .name = try gpa.dupe(u8, name),
                 .section = section,
                 .value = value,
                 .size = symbol.size,
                 .binding = symbol.binding,
             });
+            if (section != null) try defined_names.put(name, {});
         }
 
         for (object.relocations.items) |relocation| {
@@ -434,10 +472,11 @@ fn mergeProgramObjects(gpa: Allocator, path: []const u8, objects: []const Object
                 2 => data_base,
                 else => return error.ObjectReadFailed,
             };
+            const name = renames.get(relocation.symbol) orelse relocation.symbol;
             try merged.relocations.append(gpa, .{
                 .section_idx = relocation.section_idx,
                 .offset = offset_base + relocation.offset,
-                .symbol = try gpa.dupe(u8, relocation.symbol),
+                .symbol = try gpa.dupe(u8, name),
                 .kind = relocation.kind,
                 .addend = relocation.addend,
             });

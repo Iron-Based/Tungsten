@@ -269,6 +269,12 @@ struct IrModule {
     strings_capacity: usize,
 }
 
+// Byte size of the module record, for callers that store one behind a raw
+// address (an imported type is not a valid @sizeOf argument).
+fn module_size() -> usize {
+    return @sizeOf(IrModule)
+}
+
 fn new(target: u8) -> IrModule {
     return IrModule{
         .target = target,

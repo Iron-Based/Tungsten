@@ -1,0 +1,172 @@
+// Boundary parity for the wfr_abi host entry points: every malformed reader
+// corpus input goes through `wfr_abi_host_parse` and must reproduce the seed
+// reader's accept/reject record (kind, line, column) byte for byte, and every
+// accepted module verifies and emits the same object bytes twice.
+//
+// The record is the same `wfr-reader 1` text reader_parity.wfr compares, read
+// from the C-layout diagnostic record the boundary writes.
+
+import host
+import lib::fs
+import lib::list
+import lib::mem
+import lib::string_builder
+
+fn append_text(out: &mut list.List[u8], text: String) -> bool {
+    let result = { string_builder.append(out, text) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_uint(out: &mut list.List[u8], value: u64) -> bool {
+    let result = { string_builder.append_u64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn last_slash(path: String) -> u32 {
+    let len = path.len as usize
+    mut i: usize = len
+    while i > 0 as usize {
+        if path[i - 1 as usize] == '/' { return (i - 1 as usize) as u32 }
+        i -= 1 as usize
+    }
+    return 4294967295
+}
+
+// One diagnostic record in the ambient region.
+fn new_record() -> usize {
+    let addr = mem.alloc(272)
+    assert(addr != 0)
+    return addr
+}
+
+fn record_ref(address: usize) -> &mut host.Diagnostic {
+    return unsafe { address as &mut host.Diagnostic }
+}
+
+fn output_ref(address: usize) -> &mut u8 {
+    return unsafe { address as &mut u8 }
+}
+
+fn record_field(address: usize, index: usize) -> u32 {
+    return list.read_at[u32](address, index)
+}
+
+fn check_case(source_path: String, expected_path: String) -> bool {
+    mut source: []u8 = mem.raw_slice[u8](0, 0)
+    let source_read = { fs.slurp_file(source_path, &mut source) }
+    if match source_read { Ok(_) => false, Err(_) => true } {
+        print("host parity: cannot read " + source_path)
+        return false
+    }
+    // The empty input is the boundary's own invalid_argument rule (the shim
+    // rejects it before the reader runs); host.wfr tests it directly.
+    if source.len == 0 { return true }
+    mut expected: []u8 = mem.raw_slice[u8](0, 0)
+    let expected_read = { fs.slurp_file(expected_path, &mut expected) }
+    if match expected_read { Ok(_) => false, Err(_) => true } {
+        print("host parity: cannot read " + expected_path)
+        return false
+    }
+
+    let record = new_record()
+    mut handle: u32 = 0
+    mut count: usize = 0
+    let rec_parse = record_ref(record)
+    let status = { host.wfr_abi_host_parse(&source[0], source.len as usize, &mut handle, rec_parse, 1 as usize, &mut count) }
+
+    mut out = string_builder.new()
+    { let _ = append_text(&mut out, "wfr-reader 1\n") }
+    if status == host.status_ok() {
+        { let _ = append_text(&mut out, "accept\n") }
+        // The accepted module verifies and emits deterministically.
+        let rec_verify = record_ref(record)
+        let verified = { host.wfr_abi_host_verify(handle, rec_verify, 1 as usize, &mut count) }
+        if verified != host.status_ok() { return false }
+        mut first_size: usize = 0
+        mut probe: [1]u8 = [0]
+        let rec_query = record_ref(record)
+        let queried = { host.wfr_abi_host_emit_object(handle, &mut probe[0], 0 as usize, &mut first_size, rec_query, 1 as usize, &mut count) }
+        if queried != host.status_buffer_too_small() || first_size == 0 { return false }
+        let buffer_a = mem.alloc(first_size)
+        let buffer_b = mem.alloc(first_size)
+        if buffer_a == 0 || buffer_b == 0 { return false }
+        let output_a = output_ref(buffer_a)
+        let rec_a = record_ref(record)
+        mut size_a: usize = 0
+        let emitted_a = { host.wfr_abi_host_emit_object(handle, output_a, first_size, &mut size_a, rec_a, 1 as usize, &mut count) }
+        if emitted_a != host.status_ok() || size_a != first_size { return false }
+        let output_b = output_ref(buffer_b)
+        let rec_b = record_ref(record)
+        mut size_b: usize = 0
+        let emitted_b = { host.wfr_abi_host_emit_object(handle, output_b, first_size, &mut size_b, rec_b, 1 as usize, &mut count) }
+        if emitted_b != host.status_ok() || size_b != first_size { return false }
+        if !mem_equal(buffer_a, buffer_b, first_size) { return false }
+        if host.wfr_abi_host_destroy(handle) != host.status_ok() { return false }
+    } else {
+        let kind: String = if record_field(record, 2) == 1 { "reject syntax " } else { "reject verification " }
+        { let _ = append_text(&mut out, kind) }
+        { let _ = append_uint(&mut out, record_field(record, 0) as u64) }
+        { let _ = append_text(&mut out, " ") }
+        { let _ = append_uint(&mut out, record_field(record, 1) as u64) }
+        { let _ = append_text(&mut out, "\n") }
+    }
+
+    let written = { string_builder.bytes(&out) }
+    if !string_eq(written, expected) {
+        print("host parity: record mismatch in " + source_path)
+        print("--- expected ---")
+        print(expected)
+        print("--- actual ---")
+        print(written)
+        return false
+    }
+    return true
+}
+
+fn mem_equal(a: usize, b: usize, len: usize) -> bool {
+    mut i: usize = 0
+    while i < len {
+        if list.read_at[u8](a, i) != list.read_at[u8](b, i) { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn check_manifest(manifest_path: String) -> bool {
+    mut manifest: []u8 = mem.raw_slice[u8](0, 0)
+    let manifest_read = { fs.slurp_file(manifest_path, &mut manifest) }
+    if match manifest_read { Ok(_) => false, Err(_) => true } {
+        print("host parity: cannot read " + manifest_path)
+        return false
+    }
+    let manifest_len = manifest.len as usize
+    mut cursor: usize = 0
+    mut count: usize = 0
+    while cursor < manifest_len {
+        let line_start = cursor
+        while cursor < manifest_len && manifest[cursor] != '\n' { cursor += 1 as usize }
+        mut line_end = cursor
+        if line_end > line_start && manifest[line_end - 1 as usize] == '\r' { line_end -= 1 as usize }
+        if cursor < manifest_len { cursor += 1 as usize }
+        if line_end == line_start { continue }
+        let path = manifest[line_start..line_end]
+        let slash = { last_slash(path) }
+        if slash == 4294967295 { return false }
+        let dir = path[0..slash as usize]
+        let name_start = slash as usize + 1 as usize
+        let stem_end = path.len as usize - 5 as usize
+        let expected = dir + "/expected/" + path[name_start..stem_end] + ".txt"
+        if !check_case(path, expected) { return false }
+        count += 1 as usize
+    }
+    print("host parity: " + itoa(count as i64) + " boundary records match the seed reader")
+    return true
+}
+
+test "the boundary reproduces the seed reader records" {
+    let baseline = mem.allocation_count()
+    region work {
+        assert(check_manifest("libs/backend/src/wfr/reader_parity.manifest"))
+    }
+    assert(mem.allocation_count() == baseline)
+}
