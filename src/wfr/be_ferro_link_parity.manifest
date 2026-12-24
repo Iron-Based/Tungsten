@@ -1,0 +1,29 @@
+# Ferro link corpus: program objects merged, resolved against a runtime, and
+# laid out into the merged image. Each case is dumped by the seed producer
+# (src/ferro_link_parity.zig) into tests/parity/ferro/link_expected.txt and
+# re-produced by libs/backend/src/wfr/be_ferro_link_parity.wfr.
+#
+#   link <id> <program-object>... wfir=<runtime-source>
+#   linkarch <id> <program-object>... wfir=<runtime-source> archive=<object>...
+#   linkobj <id> <runtime-object> <program-object>...
+
+link hello_linux tests/parity/snapshots/linux_x86_64/examples/hello/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link hello_windows tests/parity/snapshots/windows_x86_64/examples/hello/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+link pair_linux tests/parity/snapshots/linux_x86_64/examples/hello/module.o tests/parity/snapshots/linux_x86_64/examples/globals/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link pair_windows tests/parity/snapshots/windows_x86_64/examples/hello/module.obj tests/parity/snapshots/windows_x86_64/examples/globals/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+link closures_linux tests/parity/snapshots/linux_x86_64/examples/closures/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link closures_windows tests/parity/snapshots/windows_x86_64/examples/closures/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+link strings_linux tests/parity/snapshots/linux_x86_64/examples/strings/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link strings_windows tests/parity/snapshots/windows_x86_64/examples/strings/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+link regions_linux tests/parity/snapshots/linux_x86_64/examples/regions/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link regions_windows tests/parity/snapshots/windows_x86_64/examples/regions/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+link aggregates_linux tests/parity/snapshots/linux_x86_64/examples/aggregate_args/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link aggregates_windows tests/parity/snapshots/windows_x86_64/examples/aggregate_args/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+linkarch hello_arch_linux tests/parity/snapshots/linux_x86_64/examples/hello/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir archive=tests/parity/snapshots/linux_x86_64/examples/globals/module.o
+linkarch hello_arch_windows tests/parity/snapshots/windows_x86_64/examples/hello/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir archive=tests/parity/snapshots/windows_x86_64/examples/globals/module.obj
+linkobj undef_linux tests/parity/snapshots/linux_x86_64/examples/globals/module.o tests/parity/snapshots/linux_x86_64/examples/hello/module.o
+linkobj undef_windows tests/parity/snapshots/windows_x86_64/examples/globals/module.obj tests/parity/snapshots/windows_x86_64/examples/hello/module.obj
+link missing_linux zig-out/no-such-ferro-link.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link missing_windows zig-out/no-such-ferro-link.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+link garbage_linux tests/parity/wfir/empty.wfir wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+link garbage_windows tests/parity/wfir/accepted_minimal.wfir wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir

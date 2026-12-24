@@ -135,7 +135,7 @@ fn sectionContent(obj: *const Object, section_idx: u16) ?[]const u8 {
 }
 
 /// Size of a named section in `obj`, or 0 if absent.
-fn sectionSize(obj: *const Object, name: []const u8) u64 {
+pub fn sectionSize(obj: *const Object, name: []const u8) u64 {
     for (obj.sections.items) |sec| {
         if (std.mem.eql(u8, sec.name, name)) return sec.size;
     }
@@ -351,7 +351,7 @@ fn dupeProgramSymbolName(gpa: Allocator, object_index: usize, name: []const u8) 
 /// `<object-index>$<name>` together with its relocations. Names referenced as
 /// undefined symbols by any object are external contract points and keep their
 /// spelling.
-fn mergeProgramObjects(gpa: Allocator, path: []const u8, objects: []const Object) !Object {
+pub fn mergeProgramObjects(gpa: Allocator, path: []const u8, objects: []const Object) !Object {
     if (objects.len == 0) return error.ObjectReadFailed;
 
     var external_refs = std.StringHashMap(void).init(gpa);
@@ -528,7 +528,7 @@ fn dupeArchiveSymbolName(gpa: Allocator, archive_index: usize, name: []const u8,
 /// Merge archive objects already normalized by `readArchiveObject`. Their
 /// relocation section indices are canonical (1 = text, 2 = data, 3 = TLS), so
 /// rebasing them does not require the original per-member section tables.
-fn mergeCanonicalArchives(gpa: Allocator, path: []const u8, archives: []const Object) !Object {
+pub fn mergeCanonicalArchives(gpa: Allocator, path: []const u8, archives: []const Object) !Object {
     if (archives.len == 0) return error.ObjectReadFailed;
 
     var text_size: u64 = 0;

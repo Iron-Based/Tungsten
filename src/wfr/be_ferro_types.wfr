@@ -8,6 +8,8 @@
 
 import lib::list
 import lib::mem
+import lib::string_builder
+import lib::text
 
 // Targets.
 let target_linux: u8 = 0
@@ -286,6 +288,10 @@ fn symbol_name(obj: &Object, sym: &Symbol) -> []u8 {
     return name_bytes(obj, sym.name_start, sym.name_len)
 }
 
+fn symbol_section_name(obj: &Object, sym: &Symbol) -> []u8 {
+    return name_bytes(obj, sym.section_start, sym.section_len)
+}
+
 fn relocation_symbol(obj: &Object, rel: &Relocation) -> []u8 {
     return name_bytes(obj, rel.symbol_start, rel.symbol_len)
 }
@@ -307,6 +313,33 @@ fn section_size(obj: &Object, name: String) -> u64 {
     return 0
 }
 
+// Content of the section at a canonical relocation index (1 = text, 2 = data,
+// 3 = TLS under any of its spellings), or an empty slice.
+fn section_content_by_index(obj: &Object, section_idx: u16) -> []u8 {
+    if section_idx != 1 && section_idx != 2 && section_idx != 3 {
+        return mem.raw_slice[u8](0, 0)
+    }
+    let wanted: String = if section_idx == 1 { ".text" } else if section_idx == 2 { ".data" } else { ".tls" }
+    let total = { sections_of(&obj.*) }
+    mut i: usize = 0
+    while i < total.len {
+        let sec = list.read_at[Section](total.data, i)
+        let sec_name = name_bytes(obj, sec.name_start, sec.name_len)
+        let matches = if section_idx == 3 {
+            string_eq(sec_name, ".tls") || string_eq(sec_name, ".tls$") || string_eq(sec_name, ".tdata")
+        } else {
+            string_eq(sec_name, wanted)
+        }
+        if matches {
+            let data = sec.content_data
+            let len = sec.content_len
+            return mem.raw_slice[u8](data, len)
+        }
+        i += 1 as usize
+    }
+    return mem.raw_slice[u8](0, 0)
+}
+
 // Index of the first section named `name`, or -1.
 fn find_section(obj: &Object, name: String) -> i64 {
     let total = { sections_of(&obj.*) }
@@ -318,6 +351,570 @@ fn find_section(obj: &Object, name: String) -> i64 {
         i += 1 as usize
     }
     return -1
+}
+
+// ---------------------------------------------------------------------------
+// Link-stage model: resolved addresses, name tables, and the merged image
+// ---------------------------------------------------------------------------
+
+// Merged-image section tags carried by resolved symbol addresses. The TLS
+// zero-fill keeps its own tag through resolution; layout normalizes both TLS
+// tags to .tls addresses.
+let sec_text: u8 = 0
+let sec_data: u8 = 1
+let sec_tls: u8 = 2
+let sec_tbss: u8 = 3
+
+fn text_section() -> u8 { return sec_text }
+fn data_section() -> u8 { return sec_data }
+fn tls_section() -> u8 { return sec_tls }
+fn tbss_section() -> u8 { return sec_tbss }
+
+fn section_tag_name(tag: u8) -> String {
+    if tag == sec_data { return ".data" }
+    if tag == sec_tls { return ".tls" }
+    return ".text"
+}
+
+// Windows OS imports resolve through the PE import directory, not the runtime
+// archive; on Linux there are no imports (raw syscalls only).
+let os_import_none: u8 = 0
+let os_import_kernel32: u8 = 1
+let os_import_ntdll: u8 = 2
+
+fn no_import() -> u8 { return os_import_none }
+fn kernel32_import() -> u8 { return os_import_kernel32 }
+fn ntdll_import() -> u8 { return os_import_ntdll }
+
+fn dll_name(dll: u8) -> String {
+    if dll == os_import_ntdll { return "ntdll.dll" }
+    return "kernel32.dll"
+}
+
+fn dll_count() -> usize { return 2 }
+
+// Fixed PE import-directory emission order: kernel32, then ntdll.
+fn dll_at_slot(slot: usize) -> u8 {
+    if slot == 1 { return os_import_ntdll }
+    return os_import_kernel32
+}
+
+fn dll_slot(dll: u8) -> usize {
+    if dll == os_import_ntdll { return 1 }
+    return 0
+}
+
+fn is_kernel32_name(name: []u8) -> bool {
+    if string_eq(name, "GetStdHandle") { return true }
+    if string_eq(name, "WriteFile") { return true }
+    if string_eq(name, "ReadFile") { return true }
+    if string_eq(name, "GetLastError") { return true }
+    if string_eq(name, "ExitProcess") { return true }
+    if string_eq(name, "VirtualAlloc") { return true }
+    if string_eq(name, "CreateFileW") { return true }
+    if string_eq(name, "CloseHandle") { return true }
+    if string_eq(name, "GetFileAttributesW") { return true }
+    if string_eq(name, "DeleteFileW") { return true }
+    if string_eq(name, "AllocConsole") { return true }
+    if string_eq(name, "GetProcessHeap") { return true }
+    if string_eq(name, "HeapAlloc") { return true }
+    if string_eq(name, "HeapFree") { return true }
+    return false
+}
+
+fn eq_byte(a: u8, b: u8) -> bool {
+    return a == b
+}
+
+// kernel32 by exact name, ntdll by Nt*/Zw*/Rtl* prefix; null on Linux.
+fn os_import_dll(name: []u8, target: u8) -> u8 {
+    if target == target_linux { return os_import_none }
+    if is_kernel32_name(name) { return os_import_kernel32 }
+    if text.starts_with(name, "Nt", eq_byte) { return os_import_ntdll }
+    if text.starts_with(name, "Zw", eq_byte) { return os_import_ntdll }
+    if text.starts_with(name, "Rtl", eq_byte) { return os_import_ntdll }
+    return os_import_none
+}
+
+fn is_os_import(name: []u8, target: u8) -> bool {
+    return os_import_dll(name, target) != os_import_none
+}
+
+// Size of the synthesized Windows entry stub (`call _main; ret`). The
+// relocation model's .data VA gap must agree with the PE writer's layout.
+fn pe_entry_stub_size() -> u64 { return 6 }
+
+// A resolved address: merged-image section tag plus offset.
+struct ResolvedSymbol {
+    section: u8,
+    value: u64,
+}
+
+// One name→address row; the name lives in the owning table's byte pool.
+struct SymbolRow {
+    name_start: u32,
+    name_len: u32,
+    section: u8,
+    value: u64,
+}
+
+// One name→name row (merge renames).
+struct RenameRow {
+    from_start: u32,
+    from_len: u32,
+    to_start: u32,
+    to_len: u32,
+}
+
+// One name→offset row (stub/thunk placement).
+struct StubRow {
+    name_start: u32,
+    name_len: u32,
+    offset: u64,
+}
+
+// One name table: a byte pool plus rows. Every link-stage table (symbol
+// addresses, name sets, rename and stub placement) shares this shape; row
+// types differ per table. Flat scalars only, like the Object pools.
+struct NameTable {
+    bytes_data: usize,
+    bytes_len: usize,
+    bytes_capacity: usize,
+    rows_data: usize,
+    rows_len: usize,
+    rows_capacity: usize,
+}
+
+fn new_symbol_map() -> NameTable {
+    return new_name_table()
+}
+
+fn new_name_set() -> NameTable {
+    return new_name_table()
+}
+
+fn new_name_list() -> NameTable {
+    return new_name_table()
+}
+
+fn new_rename_map() -> NameTable {
+    return new_name_table()
+}
+
+fn new_stub_map() -> NameTable {
+    return new_name_table()
+}
+
+fn new_name_table() -> NameTable {
+    return NameTable{
+        .bytes_data = 0,
+        .bytes_len = 0,
+        .bytes_capacity = 0,
+        .rows_data = 0,
+        .rows_len = 0,
+        .rows_capacity = 0,
+    }
+}
+
+fn table_rows[T](table: &NameTable) -> list.List[T] {
+    return list.List[T]{ .data = table.rows_data, .len = table.rows_len, .capacity = table.rows_capacity }
+}
+
+fn set_table_rows[T](table: &mut NameTable, items: list.List[T]) {
+    table.rows_data = items.data
+    table.rows_len = items.len
+    table.rows_capacity = items.capacity
+}
+
+fn table_append_bytes(table: &mut NameTable, name: []u8) -> u32 {
+    let start = table.bytes_len
+    mut grown = list.List[u8]{ .data = table.bytes_data, .len = table.bytes_len, .capacity = table.bytes_capacity }
+    let result = { string_builder.append(&mut grown, name) }
+    match result {
+        Ok(_) => {},
+        Err(_) => { unreachable },
+    }
+    table.bytes_data = grown.data
+    table.bytes_len = grown.len
+    table.bytes_capacity = grown.capacity
+    return start as u32
+}
+
+fn table_bytes(table: &NameTable) -> []u8 {
+    return mem.raw_slice[u8](table.bytes_data, table.bytes_len)
+}
+
+struct SimpleRow {
+    name_start: u32,
+    name_len: u32,
+}
+
+fn table_byte_range(table: &NameTable, start: u32, len: u32) -> []u8 {
+    let buf = { table_bytes(table) }
+    let from = start as usize
+    let want = len as usize
+    let end = from + want
+    if end > buf.len as usize { unreachable }
+    return buf[from..end]
+}
+
+fn table_find_symbol(table: &NameTable, name: []u8, out: &mut ResolvedSymbol) -> bool {
+    let rows = { table_rows[SymbolRow](table) }
+    mut i: usize = 0
+    while i < rows.len {
+        let row = list.read_at[SymbolRow](rows.data, i)
+        let row_name = table_byte_range(table, row.name_start, row.name_len)
+        if string_eq(row_name, name) {
+            out.section = row.section
+            out.value = row.value
+            return true
+        }
+        i += 1 as usize
+    }
+    return false
+}
+
+// First definition wins; later puts with the same name are ignored.
+fn table_put_symbol(table: &mut NameTable, name: []u8, section: u8, value: u64) {
+    mut existing = ResolvedSymbol{ .section = 0, .value = 0 }
+    if table_find_symbol(&table.*, name, &mut existing) { return }
+    let start = { table_append_bytes(table, name) }
+    let row = SymbolRow{
+        .name_start = start,
+        .name_len = name.len as u32,
+        .section = section,
+        .value = value,
+    }
+    let src = unsafe { (&row) as usize }
+    { let _ = table_append_row[SymbolRow](table, src) }
+}
+
+fn table_append_row[T](table: &mut NameTable, value_addr: usize) -> u8 {
+    mut rows = { table_rows[T](&table.*) }
+    let result = { list.append_raw(&mut rows, value_addr) }
+    match result {
+        Ok(_) => {},
+        Err(_) => { unreachable },
+    }
+    { set_table_rows[T](table, rows) }
+    return 0
+}
+
+fn table_len(table: &NameTable) -> usize {
+    return table.rows_len
+}
+
+fn table_symbol_row(table: &NameTable, index: usize) -> SymbolRow {
+    let rows = { table_rows[SymbolRow](table) }
+    if index >= rows.len { unreachable }
+    return list.read_at[SymbolRow](rows.data, index)
+}
+
+fn table_symbol_name(table: &NameTable, index: usize) -> []u8 {
+    let row = { table_symbol_row(table, index) }
+    return table_byte_range(table, row.name_start, row.name_len)
+}
+
+fn table_contains(table: &NameTable, name: []u8) -> bool {
+    let rows = { table_rows[SimpleRow](table) }
+    mut i: usize = 0
+    while i < rows.len {
+        let row = list.read_at[SimpleRow](rows.data, i)
+        let row_name = table_byte_range(table, row.name_start, row.name_len)
+        if string_eq(row_name, name) { return true }
+        i += 1 as usize
+    }
+    return false
+}
+
+fn table_add_name(table: &mut NameTable, name: []u8) {
+    if table_contains(&table.*, name) { return }
+    let start = { table_append_bytes(table, name) }
+    let row = SimpleRow{ .name_start = start, .name_len = name.len as u32 }
+    let src = unsafe { (&row) as usize }
+    { let _ = table_append_row[SimpleRow](table, src) }
+}
+
+// Append without the dedup check: the ordered-list flavor.
+fn table_append_name(table: &mut NameTable, name: []u8) {
+    let start = { table_append_bytes(table, name) }
+    let row = SimpleRow{ .name_start = start, .name_len = name.len as u32 }
+    let src = unsafe { (&row) as usize }
+    { let _ = table_append_row[SimpleRow](table, src) }
+}
+
+fn table_simple_name(table: &NameTable, index: usize) -> []u8 {
+    let rows = { table_rows[SimpleRow](table) }
+    if index >= rows.len { unreachable }
+    let row = list.read_at[SimpleRow](rows.data, index)
+    return table_byte_range(table, row.name_start, row.name_len)
+}
+
+fn table_put_rename(table: &mut NameTable, from: []u8, to: []u8) {
+    let from_start = { table_append_bytes(table, from) }
+    let to_start = { table_append_bytes(table, to) }
+    let row = RenameRow{
+        .from_start = from_start,
+        .from_len = from.len as u32,
+        .to_start = to_start,
+        .to_len = to.len as u32,
+    }
+    let src = unsafe { (&row) as usize }
+    { let _ = table_append_row[RenameRow](table, src) }
+}
+
+fn table_get_rename(table: &NameTable, from: []u8) -> []u8 {
+    let rows = { table_rows[RenameRow](table) }
+    mut i: usize = 0
+    while i < rows.len {
+        let row = list.read_at[RenameRow](rows.data, i)
+        let row_name = table_byte_range(table, row.from_start, row.from_len)
+        if string_eq(row_name, from) {
+            return table_byte_range(table, row.to_start, row.to_len)
+        }
+        i += 1 as usize
+    }
+    return from
+}
+
+fn table_put_stub(table: &mut NameTable, name: []u8, offset: u64) {
+    let start = { table_append_bytes(table, name) }
+    let row = StubRow{ .name_start = start, .name_len = name.len as u32, .offset = offset }
+    let src = unsafe { (&row) as usize }
+    { let _ = table_append_row[StubRow](table, src) }
+}
+
+fn table_get_stub(table: &NameTable, name: []u8) -> u64 {
+    let rows = { table_rows[StubRow](table) }
+    mut i: usize = 0
+    while i < rows.len {
+        let row = list.read_at[StubRow](rows.data, i)
+        let row_name = table_byte_range(table, row.name_start, row.name_len)
+        if string_eq(row_name, name) { return row.offset }
+        i += 1 as usize
+    }
+    unreachable
+}
+
+fn table_stub_name(table: &NameTable, index: usize) -> []u8 {
+    let rows = { table_rows[StubRow](table) }
+    if index >= rows.len { unreachable }
+    let row = list.read_at[StubRow](rows.data, index)
+    return table_byte_range(table, row.name_start, row.name_len)
+}
+
+// Resolver output: every undefined program symbol name, plus the map from
+// undefined symbol to its runtime definition (empty unless resolution
+// succeeded). The two tables are flat triples; views materialize on demand.
+struct ResolvedSymbols {
+    undefined_bytes_data: usize,
+    undefined_bytes_len: usize,
+    undefined_bytes_capacity: usize,
+    undefined_rows_data: usize,
+    undefined_rows_len: usize,
+    undefined_rows_capacity: usize,
+    resolved_bytes_data: usize,
+    resolved_bytes_len: usize,
+    resolved_bytes_capacity: usize,
+    resolved_rows_data: usize,
+    resolved_rows_len: usize,
+    resolved_rows_capacity: usize,
+}
+
+fn new_resolved_symbols() -> ResolvedSymbols {
+    return ResolvedSymbols{
+        .undefined_bytes_data = 0,
+        .undefined_bytes_len = 0,
+        .undefined_bytes_capacity = 0,
+        .undefined_rows_data = 0,
+        .undefined_rows_len = 0,
+        .undefined_rows_capacity = 0,
+        .resolved_bytes_data = 0,
+        .resolved_bytes_len = 0,
+        .resolved_bytes_capacity = 0,
+        .resolved_rows_data = 0,
+        .resolved_rows_len = 0,
+        .resolved_rows_capacity = 0,
+    }
+}
+
+fn resolved_undefined(rs: &ResolvedSymbols) -> NameTable {
+    return NameTable{
+        .bytes_data = rs.undefined_bytes_data,
+        .bytes_len = rs.undefined_bytes_len,
+        .bytes_capacity = rs.undefined_bytes_capacity,
+        .rows_data = rs.undefined_rows_data,
+        .rows_len = rs.undefined_rows_len,
+        .rows_capacity = rs.undefined_rows_capacity,
+    }
+}
+
+fn set_resolved_undefined(rs: &mut ResolvedSymbols, table: NameTable) {
+    rs.undefined_bytes_data = table.bytes_data
+    rs.undefined_bytes_len = table.bytes_len
+    rs.undefined_bytes_capacity = table.bytes_capacity
+    rs.undefined_rows_data = table.rows_data
+    rs.undefined_rows_len = table.rows_len
+    rs.undefined_rows_capacity = table.rows_capacity
+}
+
+fn resolved_map(rs: &ResolvedSymbols) -> NameTable {
+    return NameTable{
+        .bytes_data = rs.resolved_bytes_data,
+        .bytes_len = rs.resolved_bytes_len,
+        .bytes_capacity = rs.resolved_bytes_capacity,
+        .rows_data = rs.resolved_rows_data,
+        .rows_len = rs.resolved_rows_len,
+        .rows_capacity = rs.resolved_rows_capacity,
+    }
+}
+
+fn set_resolved_map(rs: &mut ResolvedSymbols, table: NameTable) {
+    rs.resolved_bytes_data = table.bytes_data
+    rs.resolved_bytes_len = table.bytes_len
+    rs.resolved_bytes_capacity = table.bytes_capacity
+    rs.resolved_rows_data = table.rows_data
+    rs.resolved_rows_len = table.rows_len
+    rs.resolved_rows_capacity = table.rows_capacity
+}
+
+// One PE import thunk (`jmp [rip+disp32]` into the owning DLL's IAT slot).
+struct ImportThunk {
+    name_start: u32,
+    name_len: u32,
+    rva: u64,
+    thunk_addr: u64,
+    iat_slot_addr: u64,
+    name_entry_addr: u64,
+}
+
+// Relocations applied and sections merged: program object first, then runtime,
+// with stubs/thunks appended to .text and the import block appended to .data.
+struct MergedImage {
+    text_data: usize,
+    text_len: usize,
+    data_data: usize,
+    data_len: usize,
+    bss_size: u64,
+    tls_data: usize,
+    tls_len: usize,
+    tls_zero_fill_size: u64,
+    tls_alignment: u64,
+    tls_index_offset: u64,
+    symbol_bytes_data: usize,
+    symbol_bytes_len: usize,
+    symbol_bytes_capacity: usize,
+    symbol_rows_data: usize,
+    symbol_rows_len: usize,
+    symbol_rows_capacity: usize,
+    thunks_data: usize,
+    thunks_len: usize,
+    thunks_capacity: usize,
+    import_desc_addr: u64,
+    import_desc_size: u64,
+    abs32_data: usize,
+    abs32_len: usize,
+    abs32_capacity: usize,
+    addr64_data: usize,
+    addr64_len: usize,
+    addr64_capacity: usize,
+}
+
+fn new_merged_image() -> MergedImage {
+    return MergedImage{
+        .text_data = 0,
+        .text_len = 0,
+        .data_data = 0,
+        .data_len = 0,
+        .bss_size = 0,
+        .tls_data = 0,
+        .tls_len = 0,
+        .tls_zero_fill_size = 0,
+        .tls_alignment = 8,
+        .tls_index_offset = 0,
+        .symbol_bytes_data = 0,
+        .symbol_bytes_len = 0,
+        .symbol_bytes_capacity = 0,
+        .symbol_rows_data = 0,
+        .symbol_rows_len = 0,
+        .symbol_rows_capacity = 0,
+        .thunks_data = 0,
+        .thunks_len = 0,
+        .thunks_capacity = 0,
+        .import_desc_addr = 0,
+        .import_desc_size = 0,
+        .abs32_data = 0,
+        .abs32_len = 0,
+        .abs32_capacity = 0,
+        .addr64_data = 0,
+        .addr64_len = 0,
+        .addr64_capacity = 0,
+    }
+}
+
+// The image's name→address table as a table view.
+fn image_symbols(image: &MergedImage) -> NameTable {
+    return NameTable{
+        .bytes_data = image.symbol_bytes_data,
+        .bytes_len = image.symbol_bytes_len,
+        .bytes_capacity = image.symbol_bytes_capacity,
+        .rows_data = image.symbol_rows_data,
+        .rows_len = image.symbol_rows_len,
+        .rows_capacity = image.symbol_rows_capacity,
+    }
+}
+
+fn set_image_symbols(image: &mut MergedImage, table: NameTable) {
+    image.symbol_bytes_data = table.bytes_data
+    image.symbol_bytes_len = table.bytes_len
+    image.symbol_bytes_capacity = table.bytes_capacity
+    image.symbol_rows_data = table.rows_data
+    image.symbol_rows_len = table.rows_len
+    image.symbol_rows_capacity = table.rows_capacity
+}
+
+fn image_text(image: &MergedImage) -> []u8 {
+    return mem.raw_slice[u8](image.text_data, image.text_len)
+}
+
+fn image_data(image: &MergedImage) -> []u8 {
+    return mem.raw_slice[u8](image.data_data, image.data_len)
+}
+
+fn image_tls(image: &MergedImage) -> []u8 {
+    return mem.raw_slice[u8](image.tls_data, image.tls_len)
+}
+
+fn set_image_text(image: &mut MergedImage, bytes: []u8) {
+    image.text_data = addr_of_slice(bytes)
+    image.text_len = bytes.len as usize
+}
+
+fn set_image_data(image: &mut MergedImage, bytes: []u8) {
+    image.data_data = addr_of_slice(bytes)
+    image.data_len = bytes.len as usize
+}
+
+fn set_image_tls(image: &mut MergedImage, bytes: []u8) {
+    image.tls_data = addr_of_slice(bytes)
+    image.tls_len = bytes.len as usize
+}
+
+fn addr_of_slice(bytes: []u8) -> usize {
+    if bytes.len == 0 { return 0 }
+    return unsafe { (&bytes[0]) as usize }
+}
+
+fn image_thunks(image: &MergedImage) -> list.List[ImportThunk] {
+    return list.List[ImportThunk]{ .data = image.thunks_data, .len = image.thunks_len, .capacity = image.thunks_capacity }
+}
+
+fn image_abs32_sites(image: &MergedImage) -> list.List[u64] {
+    return list.List[u64]{ .data = image.abs32_data, .len = image.abs32_len, .capacity = image.abs32_capacity }
+}
+
+fn image_addr64_sites(image: &MergedImage) -> list.List[u64] {
+    return list.List[u64]{ .data = image.addr64_data, .len = image.addr64_len, .capacity = image.addr64_capacity }
 }
 
 test "tags keep their seed spellings" {
@@ -357,5 +954,127 @@ test "object pools start empty and round-trip through the setters" {
         assert(names_of(&obj).len == 0)
         assert(section_size(&obj, ".text") == 0)
         assert(find_section(&obj, ".text") == -1)
+    }
+}
+
+test "section content lookup covers the canonical indices" {
+    region work {
+        mut obj = new_object(format_elf64, 0, 0)
+        let text = "AB"
+        { push_test_section(&mut obj, ".text", text) }
+        let data = "CD"
+        { push_test_section(&mut obj, ".data", data) }
+        let tls = "EF"
+        { push_test_section(&mut obj, ".tdata", tls) }
+
+        let loaded_text = { section_content_by_index(&obj, 1) }
+        assert(string_eq(loaded_text, "AB"))
+        let loaded_data = { section_content_by_index(&obj, 2) }
+        assert(string_eq(loaded_data, "CD"))
+        let loaded_tls = { section_content_by_index(&obj, 3) }
+        assert(string_eq(loaded_tls, "EF"))
+        let missing = { section_content_by_index(&obj, 4) }
+        assert(missing.len == 0)
+    }
+}
+
+fn push_test_section(obj: &mut Object, name: String, content: String) {
+    mut names = { names_of(&obj.*) }
+    let start = names.len
+    { let _ = string_builder.append(&mut names, name) }
+    { set_names(obj, names) }
+    mut bytes = { string_builder.new() }
+    { let _ = string_builder.append(&mut bytes, content) }
+    let stored = { string_builder.bytes(&bytes) }
+    let sec = Section{
+        .name_start = start as u32,
+        .name_len = name.len as u32,
+        .offset = 0,
+        .size = stored.len as u64,
+        .flags = 0,
+        .section_type = 0,
+        .alignment = 1,
+        .content_data = unsafe { (&stored[0]) as usize },
+        .content_len = stored.len as usize,
+    }
+    let src = unsafe { (&sec) as usize }
+    mut sections = { sections_of(&obj.*) }
+    { let _ = list.append_raw(&mut sections, src) }
+    { set_sections(obj, sections) }
+}
+
+test "name tables put, find, and rename" {
+    region work {
+        mut map = new_symbol_map()
+        { table_put_symbol(&mut map, "wfr_std_print", sec_text, 12) }
+        { table_put_symbol(&mut map, "__g0", sec_data, 40) }
+        // First definition wins.
+        { table_put_symbol(&mut map, "wfr_std_print", sec_data, 99) }
+        let map_len = { table_len(&map) }
+        print("t1 " + utoa(map_len as u64))
+        assert(map_len == 2)
+
+        mut found = ResolvedSymbol{ .section = 0, .value = 0 }
+        let hit = { table_find_symbol(&map, "wfr_std_print", &mut found) }
+        print("t2 " + (if hit { "y" } else { "n" }))
+        assert(hit)
+        assert(found.section == sec_text)
+        assert(found.value == 12)
+        let miss = { table_find_symbol(&map, "nosuch", &mut found) }
+        print("t3 " + (if miss { "y" } else { "n" }))
+        assert(!miss)
+        let second_name = { table_symbol_name(&map, 1) }
+        print("t4 " + second_name)
+        assert(string_eq(second_name, "__g0"))
+
+        let nt_hit = { text.starts_with("NtWriteFile", "Nt", eq_byte) }
+        print("t5 " + (if nt_hit { "y" } else { "n" }))
+        assert(nt_hit)
+        let kernel32 = { os_import_dll("HeapAlloc", windows_target()) }
+        print("t6 " + utoa(kernel32 as u64))
+        assert(kernel32 == os_import_kernel32)
+        let ntdll = { os_import_dll("RtlFreeHeap", windows_target()) }
+        assert(ntdll == os_import_ntdll)
+        let plain = { os_import_dll("wfr_std_print", windows_target()) }
+        assert(plain == os_import_none)
+        let on_linux = { os_import_dll("NtWriteFile", linux_target()) }
+        assert(on_linux == os_import_none)
+        assert(section_tag_name(sec_tls) == ".tls")
+        assert(pe_entry_stub_size() == 6)
+        print("t7")
+
+        mut names = new_name_set()
+        { table_add_name(&mut names, "a") }
+        { table_add_name(&mut names, "a") }
+        { table_add_name(&mut names, "b") }
+        let set_len = { table_len(&names) }
+        print("t8 " + utoa(set_len as u64))
+        assert(set_len == 2)
+        let has_b = { table_contains(&names, "b") }
+        assert(has_b)
+
+        mut ordered = new_name_list()
+        { table_append_name(&mut ordered, "a") }
+        { table_append_name(&mut ordered, "a") }
+        let list_len = { table_len(&ordered) }
+        assert(list_len == 2)
+
+        mut renames = new_rename_map()
+        { table_put_rename(&mut renames, "1$_main", "renamed") }
+        let renamed = { table_get_rename(&renames, "1$_main") }
+        print("t10 " + renamed)
+        assert(string_eq(renamed, "renamed"))
+        let kept = { table_get_rename(&renames, "other") }
+        assert(string_eq(kept, "other"))
+
+        mut stubs = new_stub_map()
+        { table_put_stub(&mut stubs, "wfr_std_print", 64) }
+        let stub_at = { table_get_stub(&stubs, "wfr_std_print") }
+        print("t11 " + utoa(stub_at as u64))
+        assert(stub_at == 64)
+        let stub_name = { table_stub_name(&stubs, 0) }
+        print("t12 " + stub_name)
+        assert(string_eq(stub_name, "wfr_std_print"))
+        print("t13")
     }
 }

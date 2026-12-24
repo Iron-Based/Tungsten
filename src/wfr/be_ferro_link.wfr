@@ -1,0 +1,1722 @@
+// Ferro section merging and layout: the program objects are concatenated into
+// one program view, platform archives into one canonical runtime view, and
+// relocations are applied onto the merged image. The merged layout is
+//   .text: [0, merged text) — program .text, then runtime .text, then the
+//           undefined-symbol stubs and OS-import thunks
+//   .data:  program .data, then runtime .data, then the optional TLS index
+//           cell and the PE import block
+// with the TLS template as its own buffer. Executable emission is the next
+// layer.
+
+import be_ferro_resolver
+import be_ferro_types
+import lib::list
+import lib::string_builder
+import lib::mem
+
+// ---------------------------------------------------------------------------
+// Merged-object construction helpers
+// ---------------------------------------------------------------------------
+
+fn intern(obj: &mut be_ferro_types.Object, text: []u8) -> u32 {
+    mut names = { be_ferro_types.names_of(&obj.*) }
+    let start = names.len
+    { let _ = string_builder.append(&mut names, text) }
+    { be_ferro_types.set_names(obj, names) }
+    return start as u32
+}
+
+fn push_section(obj: &mut be_ferro_types.Object, name: String, size: u64, content_data: usize) {
+    let name_start = { intern(obj, name) }
+    let sec = be_ferro_types.Section{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .offset = 0,
+        .size = size,
+        .flags = 0,
+        .section_type = 0,
+        .alignment = 1,
+        .content_data = content_data,
+        .content_len = size as usize,
+    }
+    let src = unsafe { (&sec) as usize }
+    mut sections = { be_ferro_types.sections_of(&obj.*) }
+    { let _ = list.append_raw(&mut sections, src) }
+    { be_ferro_types.set_sections(obj, sections) }
+}
+
+// A NOBITS merged section: a size without backing content.
+fn push_nobits_section(obj: &mut be_ferro_types.Object, name: String, size: u64, alignment: u64) {
+    let name_start = { intern(obj, name) }
+    let sec = be_ferro_types.Section{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .offset = 0,
+        .size = size,
+        .flags = 0,
+        .section_type = 0,
+        .alignment = alignment,
+        .content_data = 0,
+        .content_len = 0,
+    }
+    let src = unsafe { (&sec) as usize }
+    mut sections = { be_ferro_types.sections_of(&obj.*) }
+    { let _ = list.append_raw(&mut sections, src) }
+    { be_ferro_types.set_sections(obj, sections) }
+}
+
+// Append one symbol row of the merged object under its (possibly renamed)
+// spelling and record defined names.
+fn push_symbol(
+    obj: &mut be_ferro_types.Object,
+    renames: &be_ferro_types.NameTable,
+    source_name: []u8,
+    section: String,
+    value: u64,
+    size: u64,
+    binding: u8,
+    defined_names: &mut be_ferro_types.NameTable,
+) {
+    let final = { be_ferro_types.table_get_rename(renames, source_name) }
+    let name_start = { intern(obj, final) }
+    let section_start = { intern(obj, section) }
+    let has_section: u8 = if section.len == 0 { 0 as u8 } else { 1 as u8 }
+    let sym = be_ferro_types.Symbol{
+        .name_start = name_start,
+        .name_len = final.len as u32,
+        .has_section = has_section,
+        .section_start = section_start,
+        .section_len = section.len as u32,
+        .value = value,
+        .size = size,
+        .binding = binding,
+    }
+    let src = unsafe { (&sym) as usize }
+    mut symbols = { be_ferro_types.symbols_of(&obj.*) }
+    { let _ = list.append_raw(&mut symbols, src) }
+    { be_ferro_types.set_symbols(obj, symbols) }
+    if has_section != 0 {
+        { be_ferro_types.table_add_name(defined_names, final) }
+    }
+}
+
+fn push_relocation(
+    obj: &mut be_ferro_types.Object,
+    section_idx: u16,
+    offset: u64,
+    symbol: []u8,
+    kind: u8,
+    addend: i64,
+) {
+    let name_start = { intern(obj, symbol) }
+    let rel = be_ferro_types.Relocation{
+        .section_idx = section_idx,
+        .offset = offset,
+        .symbol_start = name_start,
+        .symbol_len = symbol.len as u32,
+        .kind = kind,
+        .addend = addend,
+    }
+    let src = unsafe { (&rel) as usize }
+    mut relocations = { be_ferro_types.relocations_of(&obj.*) }
+    { let _ = list.append_raw(&mut relocations, src) }
+    { be_ferro_types.set_relocations(obj, relocations) }
+}
+
+// The merge renames colliding private definitions as `<object-index>$<name>`.
+fn namespaced_name(object_index: usize, name: []u8) -> []u8 {
+    let digits = utoa(object_index as u64)
+    let digit_len = digits.len as usize
+    let name_len = name.len as usize
+    let total = digit_len + 1 + name_len
+    let addr = { mem.alloc(total) }
+    let buf = { mem.raw_slice[u8](addr, total) }
+    mut i: usize = 0
+    while i < digit_len {
+        buf[i] = digits[i]
+        i += 1 as usize
+    }
+    buf[digit_len] = 36
+    mut j: usize = 0
+    while j < name_len {
+        buf[digit_len + 1 + j] = name[j]
+        j += 1 as usize
+    }
+    return buf
+}
+
+// ---------------------------------------------------------------------------
+// Merged program view
+// ---------------------------------------------------------------------------
+
+// Combine Tungsten-emitted program objects into the single program view used
+// by relocation and executable writing. Symbol values and relocation offsets
+// are rebased into concatenated .text/.data sections; undefined symbols stay
+// undefined so the resolver can match them with definitions from another
+// input or the runtime.
+//
+// Independently compiled Wolframite programs reuse compiler-generated global
+// names (`__wfr_m0_$str_0`, module-prefixed helpers), so a definition that
+// collides with an earlier object's definition is namespaced as
+// `<object-index>$<name>` together with its relocations. Names referenced as
+// undefined symbols by any object are external contract points and keep their
+// spelling.
+fn merge_program_objects(objects: list.List[be_ferro_types.Object], out: &mut be_ferro_types.Object) -> u8 {
+    if objects.len == 0 { return be_ferro_types.object_read_failed_error() }
+
+    let object_count = objects.len
+    let first = { list.read_at[be_ferro_types.Object](objects.data, 0) }
+    let format = first.format
+
+    mut external_refs = { be_ferro_types.new_name_set() }
+    mut defined_names = { be_ferro_types.new_name_set() }
+    mut text_size: u64 = 0
+    mut data_size: u64 = 0
+    mut bss_size: u64 = 0
+    mut i: usize = 0
+    while i < object_count {
+        let obj = { list.read_at[be_ferro_types.Object](objects.data, i) }
+        if obj.format != format { return be_ferro_types.object_read_failed_error() }
+        text_size = text_size + be_ferro_types.section_size(&obj, ".text")
+        data_size = data_size + be_ferro_types.section_size(&obj, ".data")
+        bss_size = bss_size + be_ferro_types.section_size(&obj, ".bss")
+        let symbols = obj.symbols_len
+        mut j: usize = 0
+        while j < symbols {
+            let sym = { be_ferro_types.symbol_at(&obj, j) }
+            if sym.has_section == 0 {
+                let name = { be_ferro_types.symbol_name(&obj, &sym) }
+                { be_ferro_types.table_add_name(&mut external_refs, name) }
+            }
+            j += 1 as usize
+        }
+        i += 1 as usize
+    }
+
+    let text_addr = { mem.alloc(text_size as usize) }
+    let data_addr = { mem.alloc(data_size as usize) }
+    let fresh = { be_ferro_types.new_object(format, 0, 0) }
+    { overwrite_object(out, fresh) }
+    { be_ferro_types.set_text(out, list.List[u8]{ .data = text_addr, .len = text_size as usize, .capacity = text_size as usize }) }
+    { be_ferro_types.set_data(out, list.List[u8]{ .data = data_addr, .len = data_size as usize, .capacity = data_size as usize }) }
+    { push_section(out, ".text", text_size, text_addr) }
+    { push_section(out, ".data", data_size, data_addr) }
+    { push_nobits_section(out, ".bss", bss_size, 1) }
+
+    mut text_base: u64 = 0
+    mut data_base: u64 = 0
+    mut bss_base: u64 = 0
+    mut object_index: usize = 0
+    while object_index < object_count {
+        let obj = { list.read_at[be_ferro_types.Object](objects.data, object_index) }
+        if be_ferro_types.find_section(&obj, ".text") < 0 { return be_ferro_types.object_read_failed_error() }
+        if be_ferro_types.find_section(&obj, ".data") < 0 { return be_ferro_types.object_read_failed_error() }
+        // Colliding global definitions that no object references externally
+        // are namespaced per object.
+        mut renames = { be_ferro_types.new_rename_map() }
+        let symbols = obj.symbols_len
+        mut j: usize = 0
+        while j < symbols {
+            let sym = { be_ferro_types.symbol_at(&obj, j) }
+            if sym.has_section != 0 && sym.binding == be_ferro_types.global_binding() {
+                let name = { be_ferro_types.symbol_name(&obj, &sym) }
+                let taken = { be_ferro_types.table_contains(&defined_names, name) }
+                let referenced = { be_ferro_types.table_contains(&external_refs, name) }
+                if taken && !referenced {
+                    let renamed = { namespaced_name(object_index, name) }
+                    { be_ferro_types.table_put_rename(&mut renames, name, renamed) }
+                }
+            }
+            j += 1 as usize
+        }
+
+        let object_text = { be_ferro_types.section_content_by_index(&obj, 1) }
+        let object_data = { be_ferro_types.section_content_by_index(&obj, 2) }
+        { copy_bytes_at(text_addr, text_base, object_text) }
+        { copy_bytes_at(data_addr, data_base, object_data) }
+
+        j = 0
+        while j < symbols {
+            let sym = { be_ferro_types.symbol_at(&obj, j) }
+            if sym.has_section != 0 {
+                let section_name = { be_ferro_types.symbol_section_name(&obj, &sym) }
+                if string_eq(section_name, ".text") {
+                    { push_symbol_from(out, &renames, &obj, &sym, ".text", text_base + sym.value, &mut defined_names) }
+                } else if string_eq(section_name, ".data") {
+                    { push_symbol_from(out, &renames, &obj, &sym, ".data", data_base + sym.value, &mut defined_names) }
+                } else if string_eq(section_name, ".bss") {
+                    { push_symbol_from(out, &renames, &obj, &sym, ".bss", bss_base + sym.value, &mut defined_names) }
+                }
+                // Other sections are dropped from the merged program view.
+            } else {
+                { push_symbol_from(out, &renames, &obj, &sym, "", 0, &mut defined_names) }
+            }
+            j += 1 as usize
+        }
+
+        let relocs = obj.relocations_len
+        j = 0
+        while j < relocs {
+            let rel = { be_ferro_types.relocation_at(&obj, j) }
+            if rel.section_idx != 1 && rel.section_idx != 2 {
+                return be_ferro_types.object_read_failed_error()
+            }
+            let offset_base = if rel.section_idx == 1 { text_base } else { data_base }
+            let rel_name = { be_ferro_types.relocation_symbol(&obj, &rel) }
+            let renamed = { be_ferro_types.table_get_rename(&renames, rel_name) }
+            { push_relocation(out, rel.section_idx, offset_base + rel.offset, renamed, rel.kind, rel.addend) }
+            j += 1 as usize
+        }
+
+        text_base = text_base + object_text.len as u64
+        data_base = data_base + object_data.len as u64
+        bss_base = bss_base + be_ferro_types.section_size(&obj, ".bss")
+        object_index += 1 as usize
+    }
+
+    return be_ferro_types.ok_error()
+}
+
+// Replace `out`'s scalar columns with `fresh`'s (a fresh pool set).
+fn overwrite_object(out: &mut be_ferro_types.Object, fresh: be_ferro_types.Object) {
+    out.format = fresh.format
+    out.file_data = fresh.file_data
+    out.file_len = fresh.file_len
+    out.sections_data = fresh.sections_data
+    out.sections_len = fresh.sections_len
+    out.sections_capacity = fresh.sections_capacity
+    out.symbols_data = fresh.symbols_data
+    out.symbols_len = fresh.symbols_len
+    out.symbols_capacity = fresh.symbols_capacity
+    out.relocations_data = fresh.relocations_data
+    out.relocations_len = fresh.relocations_len
+    out.relocations_capacity = fresh.relocations_capacity
+    out.names_data = fresh.names_data
+    out.names_len = fresh.names_len
+    out.names_capacity = fresh.names_capacity
+    out.text_data = fresh.text_data
+    out.text_len = fresh.text_len
+    out.data_data = fresh.data_data
+    out.data_len = fresh.data_len
+    out.tls_data = fresh.tls_data
+    out.tls_len = fresh.tls_len
+}
+
+fn copy_bytes_at(dst: usize, offset: u64, src: []u8) {
+    if src.len == 0 { return }
+    let src_addr = unsafe { (&src[0]) as usize }
+    let ok = { mem.copy_bytes(dst + offset as usize, src_addr, src.len as usize) }
+    if !ok { unreachable }
+}
+
+// Append one of the source object's symbol rows, rebased and possibly
+// renamed.
+fn push_symbol_from(
+    obj: &mut be_ferro_types.Object,
+    renames: &be_ferro_types.NameTable,
+    source: &be_ferro_types.Object,
+    sym: &be_ferro_types.Symbol,
+    section: String,
+    value: u64,
+    defined_names: &mut be_ferro_types.NameTable,
+) {
+    let source_name = { be_ferro_types.symbol_name(source, sym) }
+    { push_symbol(obj, renames, source_name, section, value, sym.size, sym.binding, defined_names) }
+}
+
+// ---------------------------------------------------------------------------
+// Merged archive view
+// ---------------------------------------------------------------------------
+
+// Merge archive objects already normalized by `readArchiveObject`. Their
+// relocation section indices are canonical (1 = text, 2 = data, 3 = TLS), so
+// rebasing them does not require the original per-member section tables.
+fn merge_canonical_archives(archives: list.List[be_ferro_types.Object], out: &mut be_ferro_types.Object) -> u8 {
+    if archives.len == 0 { return be_ferro_types.object_read_failed_error() }
+
+    let archive_count = archives.len
+    let first = { list.read_at[be_ferro_types.Object](archives.data, 0) }
+    let format = first.format
+
+    mut text_size: u64 = 0
+    mut data_size: u64 = 0
+    mut bss_size: u64 = 0
+    mut tls_size: u64 = 0
+    mut tbss_size: u64 = 0
+    mut tls_alignment: u64 = 8
+    mut tbss_alignment: u64 = 8
+    mut i: usize = 0
+    while i < archive_count {
+        let archive = { list.read_at[be_ferro_types.Object](archives.data, i) }
+        if archive.format != format { return be_ferro_types.object_read_failed_error() }
+        text_size = text_size + be_ferro_types.section_size(&archive, ".text")
+        data_size = data_size + be_ferro_types.section_size(&archive, ".data")
+        bss_size = bss_size + be_ferro_types.section_size(&archive, ".bss")
+        let tls_index = { be_ferro_types.find_section(&archive, ".tls") }
+        if tls_index >= 0 {
+            let sec = { be_ferro_types.section_at(&archive, tls_index as usize) }
+            let align = max_u64(8, sec.alignment)
+            tls_alignment = max_u64(tls_alignment, align)
+            tls_size = align_up_u64(tls_size, align)
+            tls_size = tls_size + sec.size
+        }
+        let tbss_index = { be_ferro_types.find_section(&archive, ".tbss") }
+        if tbss_index >= 0 {
+            let sec = { be_ferro_types.section_at(&archive, tbss_index as usize) }
+            let align = max_u64(8, sec.alignment)
+            tbss_alignment = max_u64(tbss_alignment, align)
+            tbss_size = align_up_u64(tbss_size, align)
+            tbss_size = tbss_size + sec.size
+        }
+        i += 1 as usize
+    }
+
+    let text_addr = { mem.alloc(text_size as usize) }
+    let data_addr = { mem.alloc(data_size as usize) }
+    let tls_addr = { mem.alloc(tls_size as usize) }
+    { zero_bytes(tls_addr, tls_size as usize) }
+    let fresh = { be_ferro_types.new_object(format, 0, 0) }
+    { overwrite_object(out, fresh) }
+    { be_ferro_types.set_text(out, list.List[u8]{ .data = text_addr, .len = text_size as usize, .capacity = text_size as usize }) }
+    { be_ferro_types.set_data(out, list.List[u8]{ .data = data_addr, .len = data_size as usize, .capacity = data_size as usize }) }
+    { be_ferro_types.set_tls(out, list.List[u8]{ .data = tls_addr, .len = tls_size as usize, .capacity = tls_size as usize }) }
+    { push_section(out, ".text", text_size, text_addr) }
+    { push_section(out, ".data", data_size, data_addr) }
+    { push_nobits_section(out, ".bss", bss_size, 1) }
+    if tls_size > 0 {
+        { push_aligned_section(out, ".tls", tls_size, tls_alignment, tls_addr) }
+    }
+    if tbss_size > 0 {
+        { push_nobits_section(out, ".tbss", tbss_size, tbss_alignment) }
+    }
+
+    mut text_base: u64 = 0
+    mut data_base: u64 = 0
+    mut bss_base: u64 = 0
+    mut tls_base: u64 = 0
+    mut tbss_base: u64 = 0
+    mut archive_index: usize = 0
+    while archive_index < archive_count {
+        let archive = { list.read_at[be_ferro_types.Object](archives.data, archive_index) }
+        // Private names collide across independently built members: every
+        // local identity is namespaced to its archive.
+        mut local_names = { be_ferro_types.new_name_set() }
+        let symbols = archive.symbols_len
+        mut j: usize = 0
+        while j < symbols {
+            let sym = { be_ferro_types.symbol_at(&archive, j) }
+            if sym.binding == be_ferro_types.local_binding() {
+                let name = { be_ferro_types.symbol_name(&archive, &sym) }
+                { be_ferro_types.table_add_name(&mut local_names, name) }
+            }
+            j += 1 as usize
+        }
+
+        mut archive_tls_alignment: u64 = 8
+        mut archive_tbss_alignment: u64 = 8
+        let tls_index = { be_ferro_types.find_section(&archive, ".tls") }
+        if tls_index >= 0 {
+            let sec = { be_ferro_types.section_at(&archive, tls_index as usize) }
+            archive_tls_alignment = max_u64(8, sec.alignment)
+        }
+        let tbss_index = { be_ferro_types.find_section(&archive, ".tbss") }
+        if tbss_index >= 0 {
+            let sec = { be_ferro_types.section_at(&archive, tbss_index as usize) }
+            archive_tbss_alignment = max_u64(8, sec.alignment)
+        }
+        tls_base = align_up_u64(tls_base, archive_tls_alignment)
+        tbss_base = align_up_u64(tbss_base, archive_tbss_alignment)
+
+        let archive_text = { be_ferro_types.section_content_by_index(&archive, 1) }
+        let archive_data = { be_ferro_types.section_content_by_index(&archive, 2) }
+        { copy_bytes_at(text_addr, text_base, archive_text) }
+        { copy_bytes_at(data_addr, data_base, archive_data) }
+        let archive_tls = { be_ferro_types.section_content_by_index(&archive, 3) }
+        if archive_tls.len > 0 {
+            { copy_bytes_at(tls_addr, tls_base, archive_tls) }
+        }
+
+        j = 0
+        while j < symbols {
+            let sym = { be_ferro_types.symbol_at(&archive, j) }
+            if sym.has_section != 0 {
+                let section_name = { be_ferro_types.symbol_section_name(&archive, &sym) }
+                if string_eq(section_name, ".text") {
+                    { push_archive_symbol(out, archive_index, &local_names, &archive, &sym, ".text", text_base + sym.value) }
+                } else if string_eq(section_name, ".data") {
+                    { push_archive_symbol(out, archive_index, &local_names, &archive, &sym, ".data", data_base + sym.value) }
+                } else if string_eq(section_name, ".bss") {
+                    { push_archive_symbol(out, archive_index, &local_names, &archive, &sym, ".bss", bss_base + sym.value) }
+                } else if string_eq(section_name, ".tls") {
+                    { push_archive_symbol(out, archive_index, &local_names, &archive, &sym, ".tls", tls_base + sym.value) }
+                } else if string_eq(section_name, ".tbss") {
+                    { push_archive_symbol(out, archive_index, &local_names, &archive, &sym, ".tbss", tbss_base + sym.value) }
+                }
+            } else {
+                { push_archive_symbol(out, archive_index, &local_names, &archive, &sym, "", 0) }
+            }
+            j += 1 as usize
+        }
+
+        let relocs = archive.relocations_len
+        j = 0
+        while j < relocs {
+            let rel = { be_ferro_types.relocation_at(&archive, j) }
+            if rel.section_idx != 1 && rel.section_idx != 2 && rel.section_idx != 3 {
+                return be_ferro_types.object_read_failed_error()
+            }
+            let offset_base = if rel.section_idx == 1 { text_base } else if rel.section_idx == 2 { data_base } else { tls_base }
+            let rel_name = { be_ferro_types.relocation_symbol(&archive, &rel) }
+            let renamed = { archive_symbol_name(archive_index, &local_names, rel_name) }
+            { push_relocation(out, rel.section_idx, offset_base + rel.offset, renamed, rel.kind, rel.addend) }
+            j += 1 as usize
+        }
+
+        text_base = text_base + archive_text.len as u64
+        data_base = data_base + archive_data.len as u64
+        bss_base = bss_base + be_ferro_types.section_size(&archive, ".bss")
+        tls_base = tls_base + be_ferro_types.section_size(&archive, ".tls")
+        tbss_base = tbss_base + be_ferro_types.section_size(&archive, ".tbss")
+        archive_index += 1 as usize
+    }
+
+    return be_ferro_types.ok_error()
+}
+
+fn push_aligned_section(obj: &mut be_ferro_types.Object, name: String, size: u64, alignment: u64, content_data: usize) {
+    let name_start = { intern(obj, name) }
+    let sec = be_ferro_types.Section{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .offset = 0,
+        .size = size,
+        .flags = 0,
+        .section_type = 0,
+        .alignment = alignment,
+        .content_data = content_data,
+        .content_len = size as usize,
+    }
+    let src = unsafe { (&sec) as usize }
+    mut sections = { be_ferro_types.sections_of(&obj.*) }
+    { let _ = list.append_raw(&mut sections, src) }
+    { be_ferro_types.set_sections(obj, sections) }
+}
+
+// Independent Zig archives reuse compiler-generated local names and global
+// std helper specializations. Preserve unique/public names, but make every
+// colliding private identity unique across the archive set.
+fn archive_symbol_name(archive_index: usize, local_names: &be_ferro_types.NameTable, name: []u8) -> []u8 {
+    let taken = { be_ferro_types.table_contains(local_names, name) }
+    if taken {
+        return { namespaced_name(archive_index, name) }
+    }
+    return name
+}
+
+fn push_archive_symbol(
+    obj: &mut be_ferro_types.Object,
+    archive_index: usize,
+    local_names: &be_ferro_types.NameTable,
+    source: &be_ferro_types.Object,
+    sym: &be_ferro_types.Symbol,
+    section: String,
+    value: u64,
+) {
+    let source_name = { be_ferro_types.symbol_name(source, sym) }
+    let final = { archive_symbol_name(archive_index, local_names, source_name) }
+    let name_start = { intern(obj, final) }
+    let section_start = { intern(obj, section) }
+    let has_section: u8 = if section.len == 0 { 0 as u8 } else { 1 as u8 }
+    let row = be_ferro_types.Symbol{
+        .name_start = name_start,
+        .name_len = final.len as u32,
+        .has_section = has_section,
+        .section_start = section_start,
+        .section_len = section.len as u32,
+        .value = value,
+        .size = sym.size,
+        .binding = sym.binding,
+    }
+    let src = unsafe { (&row) as usize }
+    mut symbols = { be_ferro_types.symbols_of(&obj.*) }
+    { let _ = list.append_raw(&mut symbols, src) }
+    { be_ferro_types.set_symbols(obj, symbols) }
+}
+
+fn max_u64(a: u64, b: u64) -> u64 {
+    if a > b { return a }
+    return b
+}
+
+fn align_up_u64(value: u64, alignment: u64) -> u64 {
+    if alignment == 0 { return value }
+    let rem = value % alignment
+    if rem == 0 { return value }
+    return value + (alignment - rem)
+}
+
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Relocation application
+// ---------------------------------------------------------------------------
+
+fn write_u64(buf: []u8, off: usize, value: u64) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 8 {
+        buf[off + i] = (rest % 256) as u8
+        rest = rest / 256
+        i += 1 as usize
+    }
+}
+
+fn write_u32(buf: []u8, off: usize, value: u32) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 4 {
+        buf[off + i] = (rest % 256) as u8
+        rest = rest / 256
+        i += 1 as usize
+    }
+}
+
+// Apply one relocation to `buf` (a merged .text, .data, or TLS slice).
+// `section_base` is the merged-image address where `buf` starts; `symbols`
+// maps names to their merged addresses. `gap` converts merged addresses to
+// virtual-address offsets so cross-section references account for the
+// alignment gap between .text and .data.
+fn apply_reloc(
+    rel: &be_ferro_types.Relocation,
+    symbol: []u8,
+    section_base: u64,
+    buf: []u8,
+    symbols: &be_ferro_types.NameTable,
+    gap: u64,
+    aligned_tls_size: u64,
+) -> u8 {
+    let failed = { be_ferro_types.relocation_failed_error() }
+    mut addr = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+    let known = { be_ferro_types.table_find_symbol(symbols, symbol, &mut addr) }
+    if !known { return failed }
+    let symbol_is_tls = addr.section == be_ferro_types.tls_section()
+    let tls_kind = rel.kind == be_ferro_types.secrel32_reloc() || rel.kind == be_ferro_types.tpoff32_reloc()
+    if symbol_is_tls != tls_kind {
+        // A TLS offset is meaningful only to the platform's TLS relocation;
+        // conversely those relocations cannot target process-global storage.
+        return failed
+    }
+    let s_merged = addr.value
+    let s_va = if addr.section == be_ferro_types.data_section() { s_merged + gap } else { s_merged }
+    let site_merged = section_base + rel.offset
+    let p_va = if rel.section_idx == 2 { site_merged + gap } else { site_merged }
+    let off = rel.offset as usize
+    let ok = { be_ferro_types.ok_error() }
+
+    if rel.kind == be_ferro_types.pc32_reloc() {
+        // S + A - P, sign-extended to 64, must fit in i32.
+        let disp = s_va as i64 + rel.addend - p_va as i64
+        if disp < -2147483648 || disp > 2147483647 { return failed }
+        if off + 4 > buf.len as usize { return failed }
+        { write_u32(buf, off, disp as u32) }
+        return ok
+    }
+    if rel.kind == be_ferro_types.addr64_reloc() {
+        // S + A.
+        let addend_u64 = rel.addend as u64
+        let absolute = s_va + addend_u64
+        if off + 8 > buf.len as usize { return failed }
+        { write_u64(buf, off, absolute) }
+        return ok
+    }
+    if rel.kind == be_ferro_types.abs32_reloc() {
+        // S + A, 32-bit absolute (signed).
+        let absolute = s_va as i64 + rel.addend
+        if absolute < -2147483648 || absolute > 2147483647 { return failed }
+        if off + 4 > buf.len as usize { return failed }
+        { write_u32(buf, off, absolute as u32) }
+        return ok
+    }
+    if rel.kind == be_ferro_types.secrel32_reloc() {
+        // The PE loader returns a pointer to this thread's copy of the
+        // template; SECREL is only the symbol's byte offset within it.
+        let value = addr.value as i64 + rel.addend
+        if value < 0 || value > 4294967295 { return failed }
+        if off + 4 > buf.len as usize { return failed }
+        { write_u32(buf, off, value as u32) }
+        return ok
+    }
+    // tpoff32: x86_64 static TLS variant II places the thread pointer after
+    // the aligned TLS block, so offsets grow backwards from FS:0.
+    let value = addr.value as i64 + rel.addend - aligned_tls_size as i64
+    if value < -2147483648 || value > 2147483647 { return failed }
+    if off + 4 > buf.len as usize { return failed }
+    { write_u32(buf, off, value as u32) }
+    return ok
+}
+
+// Whether `name` is genuinely undefined: not defined in the program or
+// runtime symbol tables, and not resolved against the runtime. Membership
+// (not address) is enough, so this does not depend on the stub layout.
+fn symbol_needs_stub(
+    program: &be_ferro_types.Object,
+    runtime: &be_ferro_types.Object,
+    resolved: &be_ferro_types.ResolvedSymbols,
+    name: []u8,
+) -> bool {
+    let program_symbols = program.symbols_len
+    mut i: usize = 0
+    while i < program_symbols {
+        let sym = { be_ferro_types.symbol_at(program, i) }
+        if sym.has_section != 0 {
+            let sym_name = { be_ferro_types.symbol_name(program, &sym) }
+            if string_eq(sym_name, name) { return false }
+        }
+        i += 1 as usize
+    }
+    let runtime_symbols = runtime.symbols_len
+    i = 0
+    while i < runtime_symbols {
+        let sym = { be_ferro_types.symbol_at(runtime, i) }
+        if sym.has_section != 0 {
+            let sym_name = { be_ferro_types.symbol_name(runtime, &sym) }
+            if string_eq(sym_name, name) { return false }
+        }
+        i += 1 as usize
+    }
+    let map = { be_ferro_types.resolved_map(resolved) }
+    mut addr = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+    let known = { be_ferro_types.table_find_symbol(&map, name, &mut addr) }
+    if known { return false }
+    return true
+}
+
+// .tls is the archive merge's canonical spelling; the other two are accepted
+// for directly-read COFF and ELF objects.
+fn tls_data_section_index(obj: &be_ferro_types.Object) -> i64 {
+    let tls = { be_ferro_types.find_section(obj, ".tls") }
+    if tls >= 0 { return tls }
+    let tls_dollar = { be_ferro_types.find_section(obj, ".tls$") }
+    if tls_dollar >= 0 { return tls_dollar }
+    return { be_ferro_types.find_section(obj, ".tdata") }
+}
+
+fn tls_data_size(obj: &be_ferro_types.Object) -> u64 {
+    let index = { tls_data_section_index(obj) }
+    if index < 0 { return 0 }
+    let sec = { be_ferro_types.section_at(obj, index as usize) }
+    return sec.size
+}
+
+fn tls_data_alignment(obj: &be_ferro_types.Object) -> u64 {
+    let index = { tls_data_section_index(obj) }
+    if index < 0 { return 8 }
+    let sec = { be_ferro_types.section_at(obj, index as usize) }
+    return max_u64(8, sec.alignment)
+}
+
+fn tls_bss_alignment(obj: &be_ferro_types.Object) -> u64 {
+    let index = { be_ferro_types.find_section(obj, ".tbss") }
+    if index < 0 { return 8 }
+    let sec = { be_ferro_types.section_at(obj, index as usize) }
+    return max_u64(8, sec.alignment)
+}
+
+fn is_tls_data_section_name(name: []u8) -> bool {
+    return string_eq(name, ".tls") || string_eq(name, ".tls$") || string_eq(name, ".tdata")
+}
+
+// Apply relocations and merge .text/.data/.bss from the program object and
+// the runtime into the merged image.
+//
+// Merged layout (relative addresses starting at 0):
+//   .text: [0, merged text)  — program .text, then runtime .text, then stubs
+//   .data: program .data, then runtime .data, then the optional TLS index
+//          cell and the import block
+//   .bss:  zero-initialized, size = sum of both .bss sizes
+//
+// Returns RelocationFailed if a referenced symbol is undefined or a PC32
+// displacement is out of range.
+fn apply_relocations(
+    program: &be_ferro_types.Object,
+    runtime: &be_ferro_types.Object,
+    resolved: &be_ferro_types.ResolvedSymbols,
+    target: u8,
+    image: &mut be_ferro_types.MergedImage,
+) -> u8 {
+    let failed = { be_ferro_types.relocation_failed_error() }
+    let ok = { be_ferro_types.ok_error() }
+    if be_ferro_types.find_section(program, ".text") < 0 { return be_ferro_types.object_read_failed_error() }
+    if be_ferro_types.find_section(program, ".data") < 0 { return be_ferro_types.object_read_failed_error() }
+    if be_ferro_types.find_section(runtime, ".text") < 0 { return be_ferro_types.object_read_failed_error() }
+    if be_ferro_types.find_section(runtime, ".data") < 0 { return be_ferro_types.object_read_failed_error() }
+
+    let windows = target == be_ferro_types.windows_target()
+    let prog_text_size = { be_ferro_types.section_size(program, ".text") }
+    let prog_data_size = { be_ferro_types.section_size(program, ".data") }
+    let rt_text_size = { be_ferro_types.section_size(runtime, ".text") }
+    let rt_data_size = { be_ferro_types.section_size(runtime, ".data") }
+    let prog_bss_size = { be_ferro_types.section_size(program, ".bss") }
+    let rt_bss_size = { be_ferro_types.section_size(runtime, ".bss") }
+    let prog_tls_size = { tls_data_size(program) }
+    let rt_tls_size = { tls_data_size(runtime) }
+    let prog_tbss_size = { be_ferro_types.section_size(program, ".tbss") }
+    let rt_tbss_size = { be_ferro_types.section_size(runtime, ".tbss") }
+    let rt_tls_align = { tls_data_alignment(runtime) }
+    let rt_tbss_align = { tls_bss_alignment(runtime) }
+    let rt_tls_base = align_up_u64(prog_tls_size, rt_tls_align)
+    let rt_tbss_base = align_up_u64(prog_tbss_size, rt_tbss_align)
+    let merged_tls_size = rt_tls_base + rt_tls_size
+    let merged_tbss_size = rt_tbss_base + rt_tbss_size
+    let prog_tls_align = { tls_data_alignment(program) }
+    let prog_tbss_align = { tls_bss_alignment(program) }
+    let tls_alignment = max_u64(max_u64(prog_tls_align, rt_tls_align), max_u64(prog_tbss_align, rt_tbss_align))
+    let aligned_tls_size = align_up_u64(merged_tls_size + merged_tbss_size, tls_alignment)
+
+    let merged_text_size = prog_text_size + rt_text_size
+    let merged_bss_size = prog_bss_size + rt_bss_size
+
+    // ---- Collect genuinely-undefined symbols (program then runtime). ----
+    mut undef_names = { be_ferro_types.new_name_list() }
+    mut prog_undef_names = { be_ferro_types.new_name_list() }
+
+    let program_relocs = program.relocations_len
+    mut i: usize = 0
+    while i < program_relocs {
+        let rel = { be_ferro_types.relocation_at(program, i) }
+        let rel_name = { be_ferro_types.relocation_symbol(program, &rel) }
+        let tls_index = string_eq(rel_name, "_tls_index")
+        if !(windows && tls_index) {
+            let needed = { symbol_needs_stub(program, runtime, resolved, rel_name) }
+            if needed {
+                { be_ferro_types.table_append_name(&mut undef_names, rel_name) }
+                { be_ferro_types.table_append_name(&mut prog_undef_names, rel_name) }
+            }
+        }
+        i += 1 as usize
+    }
+    let runtime_relocs = runtime.relocations_len
+    i = 0
+    while i < runtime_relocs {
+        let rel = { be_ferro_types.relocation_at(runtime, i) }
+        let rel_name = { be_ferro_types.relocation_symbol(runtime, &rel) }
+        let tls_index = string_eq(rel_name, "_tls_index")
+        if !(windows && tls_index) {
+            let needed = { symbol_needs_stub(program, runtime, resolved, rel_name) }
+            if needed {
+                { be_ferro_types.table_append_name(&mut undef_names, rel_name) }
+            }
+        }
+        i += 1 as usize
+    }
+
+    // Split undefined symbols into OS imports (Windows kernel32/ntdll) vs.
+    // unresolved. On Linux (or for any non-import name) there are no import
+    // thunks: an undefined symbol referenced by the *program* is a hard
+    // error rather than a silent `ret` stub. Symbols that only the runtime
+    // archive references internally (e.g. compiler-rt helpers) keep a `ret`
+    // stub.
+    mut import_names = { be_ferro_types.new_name_list() }
+    mut import_dlls = { list.new[u8]() }
+    mut stub_total_size: u64 = 0
+    let undef_count = { be_ferro_types.table_len(&undef_names) }
+    mut u: usize = 0
+    while u < undef_count {
+        let name = { be_ferro_types.table_simple_name(&undef_names, u) }
+        let dll = { be_ferro_types.os_import_dll(name, target) }
+        if dll != be_ferro_types.no_import() {
+            { be_ferro_types.table_append_name(&mut import_names, name) }
+            { let _ = list.append[u8](&mut import_dlls, dll) }
+            stub_total_size = stub_total_size + 6
+        } else {
+            // Is this name referenced by the program object?
+            let prog_undef_count = { be_ferro_types.table_len(&prog_undef_names) }
+            mut p: usize = 0
+            mut from_prog = false
+            while p < prog_undef_count {
+                let prog_name = { be_ferro_types.table_simple_name(&prog_undef_names, p) }
+                if string_eq(prog_name, name) {
+                    from_prog = true
+                    p = prog_undef_count
+                }
+                p += 1 as usize
+            }
+            if from_prog { return be_ferro_types.undefined_symbol_error() }
+            // Runtime-internal: keep a 1-byte `ret` stub.
+            stub_total_size = stub_total_size + 1
+        }
+        u += 1 as usize
+    }
+
+    // ---- Build the symbol address map and merged .text. ----
+    mut symbols = { be_ferro_types.new_symbol_map() }
+    let text_total = merged_text_size + stub_total_size
+    let text_addr = { mem.alloc(text_total as usize) }
+    { zero_bytes(text_addr, text_total as usize) }
+    let merged_text = { mem.raw_slice[u8](text_addr, text_total as usize) }
+    let prog_text = { be_ferro_types.section_content_by_index(program, 1) }
+    let rt_text = { be_ferro_types.section_content_by_index(runtime, 1) }
+    { copy_bytes_at(text_addr, 0, prog_text) }
+    { copy_bytes_at(text_addr, prog_text_size, rt_text) }
+
+    // Assign merged-text offsets to each undefined symbol.
+    mut stub_offsets = { be_ferro_types.new_stub_map() }
+    mut cur: u64 = merged_text_size
+    u = 0
+    while u < undef_count {
+        let name = { be_ferro_types.table_simple_name(&undef_names, u) }
+        { be_ferro_types.table_put_stub(&mut stub_offsets, name, cur) }
+        let imported = { be_ferro_types.is_os_import(name, target) }
+        if imported {
+            cur = cur + 6
+        } else {
+            cur = cur + 1
+        }
+        u += 1 as usize
+    }
+
+    // Fill runtime-internal stubs with `ret`.
+    u = 0
+    while u < undef_count {
+        let name = { be_ferro_types.table_simple_name(&undef_names, u) }
+        let imported = { be_ferro_types.is_os_import(name, target) }
+        if !imported {
+            let off = { be_ferro_types.table_get_stub(&stub_offsets, name) }
+            merged_text[off as usize] = 0xc3
+            { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), off) }
+        }
+        u += 1 as usize
+    }
+    { be_ferro_types.set_image_text(image, merged_text) }
+
+    // data_base is now after .text including stubs/thunks. On Windows the PE
+    // writer appends the synthesized entry stub (`pe_entry_stub_size` bytes)
+    // to merged .text before .data begins, so .data's VA is the page-aligned
+    // address after `data_base + pe_entry_stub_size`. The gap must be taken
+    // from that layout or every .data reference is off by up to the stub
+    // size whenever `data_base + stub` crosses a page boundary.
+    let data_base = merged_text_size + stub_total_size
+    mut data_va_gap: u64 = 0
+    if windows {
+        // PE section alignment: .data starts on the next page boundary after
+        // merged .text plus the entry stub.
+        let data_start = data_base + { be_ferro_types.pe_entry_stub_size() }
+        data_va_gap = align_up_u64(data_start, 4096) - data_base
+    } else {
+        // PT_LOAD segments must not share a page with incompatible
+        // permissions, especially the page containing the entry stub.
+        let has_tls = merged_tls_size + merged_tbss_size > 0
+        let entry_stub_size: u64 = if has_tls { 34 as u64 } else { 14 as u64 }
+        let phdr_count: u64 = if has_tls { 4 as u64 } else { 2 as u64 }
+        let header_size: u64 = 64 as u64 + phdr_count * 56 as u64
+        let data_file_off = align_up_u64(header_size + data_base + entry_stub_size, 4096)
+        data_va_gap = data_file_off - header_size - data_base
+    }
+
+    // The Windows loader writes this module's TLS slot here before entry.
+    // Keep the cell in writable .data and point every _tls_index REL32 at it.
+    let emit_tls_index = windows && merged_tls_size + merged_tbss_size > 0
+    let ordinary_data_size = prog_data_size + rt_data_size
+    let tls_index_offset = if emit_tls_index { align_up_u64(ordinary_data_size, 4) } else { ordinary_data_size }
+    let tls_index_size: u64 = if emit_tls_index { 4 as u64 } else { 0 as u64 }
+    let import_data_offset = tls_index_offset + tls_index_size
+
+    // Program-defined symbols (.text/.data/TLS only).
+    let program_symbols = program.symbols_len
+    i = 0
+    while i < program_symbols {
+        let sym = { be_ferro_types.symbol_at(program, i) }
+        if sym.has_section != 0 {
+            let name = { be_ferro_types.symbol_name(program, &sym) }
+            let dotted = name.len > 0 && name[0] == 46
+            if !dotted {
+                let section_name = { be_ferro_types.symbol_section_name(program, &sym) }
+                if string_eq(section_name, ".text") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), sym.value) }
+                } else if string_eq(section_name, ".data") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), data_base + sym.value) }
+                } else if is_tls_data_section_name(section_name) {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), sym.value) }
+                } else if string_eq(section_name, ".tbss") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), merged_tls_size + sym.value) }
+                }
+            }
+        }
+        i += 1 as usize
+    }
+
+    // Runtime-defined symbols (.text/.data/TLS only). First definition wins.
+    let runtime_symbols = runtime.symbols_len
+    i = 0
+    while i < runtime_symbols {
+        let sym = { be_ferro_types.symbol_at(runtime, i) }
+        if sym.has_section != 0 {
+            let name = { be_ferro_types.symbol_name(runtime, &sym) }
+            let dotted = name.len > 0 && name[0] == 46
+            if !dotted {
+                let section_name = { be_ferro_types.symbol_section_name(runtime, &sym) }
+                if string_eq(section_name, ".text") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), prog_text_size + sym.value) }
+                } else if string_eq(section_name, ".data") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), data_base + prog_data_size + sym.value) }
+                } else if is_tls_data_section_name(section_name) {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), rt_tls_base + sym.value) }
+                } else if string_eq(section_name, ".tbss") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), merged_tls_size + rt_tbss_base + sym.value) }
+                }
+            }
+        }
+        i += 1 as usize
+    }
+
+    // Resolved undefined program symbols point to runtime definitions,
+    // adjusted to merged addresses.
+    let resolved_map = { be_ferro_types.resolved_map(resolved) }
+    let resolved_count = { be_ferro_types.table_len(&resolved_map) }
+    mut r: usize = 0
+    while r < resolved_count {
+        let row = { be_ferro_types.table_symbol_row(&resolved_map, r) }
+        let name = { be_ferro_types.table_symbol_name(&resolved_map, r) }
+        let tag = row.section
+        let text_tag = { be_ferro_types.text_section() }
+        let data_tag = { be_ferro_types.data_section() }
+        let tls_tag = { be_ferro_types.tls_section() }
+        let tbss_tag = { be_ferro_types.tbss_section() }
+        if tag == text_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, text_tag, prog_text_size + row.value) }
+        } else if tag == data_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, data_tag, data_base + prog_data_size + row.value) }
+        } else if tag == tls_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, tls_tag, rt_tls_base + row.value) }
+        } else if tag == tbss_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, tls_tag, merged_tls_size + rt_tbss_base + row.value) }
+        }
+        r += 1 as usize
+    }
+
+    // Add kernel32 import thunks to the symbol map (thunk code filled below).
+    let import_count = { be_ferro_types.table_len(&import_names) }
+    mut n: usize = 0
+    while n < import_count {
+        let name = { be_ferro_types.table_simple_name(&import_names, n) }
+        let off = { be_ferro_types.table_get_stub(&stub_offsets, name) }
+        { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), off) }
+        n += 1 as usize
+    }
+    if emit_tls_index {
+        { be_ferro_types.table_put_symbol(&mut symbols, "_tls_index", be_ferro_types.data_section(), data_base + tls_index_offset) }
+    }
+
+    // ---- Build the PE import block (per-DLL IAT/INT arrays, hint/name
+    // entries, DLL names, then the descriptor array). The block is laid out
+    // and filled in its own buffer first so merged .data can be allocated
+    // with the exact final size; it is appended after the program and
+    // runtime data. There is one descriptor per used DLL, in the fixed
+    // emission order (`dll_at_slot`), followed by the all-zero terminator
+    // descriptor the loader expects.
+    mut import_thunks = { list.new[be_ferro_types.ImportThunk]() }
+    mut import_desc_addr: u64 = 0
+    mut import_desc_size: u64 = 0
+    mut block_addr: usize = 0
+    mut block_len: usize = 0
+    if import_count > 0 {
+        let block_merged_base = data_base + import_data_offset
+        // PE layout constants; these must match the PE executable writer:
+        // .data's VA is the page-aligned address after merged .text plus the
+        // synthesized entry stub.
+        let pe_text_base: u64 = 4096
+        let pe_data_vaddr = align_up_u64(pe_text_base + data_base + { be_ferro_types.pe_entry_stub_size() }, 4096)
+        let built = { build_import_block(&import_names, &import_dlls, block_merged_base, data_base, pe_text_base, pe_data_vaddr, &stub_offsets, merged_text, &mut import_thunks, &mut import_desc_addr, &mut import_desc_size) }
+        block_addr = built.addr
+        block_len = built.len
+    }
+
+    // Build merged .data: program data, runtime data, the optional TLS index
+    // cell, then the import block (whose IAT slots the loader patches).
+    let merged_data_size = import_data_offset + block_len as u64
+    let data_addr = { mem.alloc(merged_data_size as usize) }
+    { zero_bytes(data_addr, merged_data_size as usize) }
+    let merged_data = { mem.raw_slice[u8](data_addr, merged_data_size as usize) }
+    let prog_data = { be_ferro_types.section_content_by_index(program, 2) }
+    let rt_data = { be_ferro_types.section_content_by_index(runtime, 2) }
+    { copy_bytes_at(data_addr, 0, prog_data) }
+    { copy_bytes_at(data_addr, prog_data_size, rt_data) }
+    if emit_tls_index {
+        // The TLS index cell is zero; the loader fills it before entry.
+        { zero_bytes(data_addr + tls_index_offset as usize, 4) }
+    }
+    if block_len > 0 {
+                let block_bytes = { mem.raw_slice[u8](block_addr, block_len) }
+        { copy_bytes_at(data_addr, import_data_offset, block_bytes) }
+    }
+    { be_ferro_types.set_image_data(image, merged_data) }
+
+    // The TLS template has its own lifetime: loaders copy these bytes for
+    // each thread instead of mapping them as the thread's writable storage.
+    let tls_addr = { mem.alloc(merged_tls_size as usize) }
+    { zero_bytes(tls_addr, merged_tls_size as usize) }
+    let merged_tls = { mem.raw_slice[u8](tls_addr, merged_tls_size as usize) }
+    let prog_tls_index = { tls_data_section_index(program) }
+    if prog_tls_index >= 0 && prog_tls_size > 0 {
+        let sec = { be_ferro_types.section_at(program, prog_tls_index as usize) }
+                let prog_tls_bytes = { be_ferro_types.section_content(&sec) }
+        { copy_bytes_at(tls_addr, 0, prog_tls_bytes) }
+    }
+    let rt_tls_index = { tls_data_section_index(runtime) }
+    if rt_tls_index >= 0 && rt_tls_size > 0 {
+        let sec = { be_ferro_types.section_at(runtime, rt_tls_index as usize) }
+                let rt_tls_bytes = { be_ferro_types.section_content(&sec) }
+        { copy_bytes_at(tls_addr, rt_tls_base, rt_tls_bytes) }
+    }
+    { be_ferro_types.set_image_tls(image, merged_tls) }
+
+    // ---- Apply relocations: program object. ----
+    i = 0
+    mut abs32_sites = { list.new[u64]() }
+    mut addr64_sites = { list.new[u64]() }
+    while i < program_relocs {
+        let rel = { be_ferro_types.relocation_at(program, i) }
+        let rel_name = { be_ferro_types.relocation_symbol(program, &rel) }
+        if rel.section_idx == 3 && rel.kind != be_ferro_types.secrel32_reloc() && rel.kind != be_ferro_types.tpoff32_reloc() {
+            return failed
+        }
+        let base = if rel.section_idx == 2 { data_base } else { 0 as u64 }
+        mut buf = merged_text
+        if rel.section_idx == 2 {
+            buf = merged_data
+        } else if rel.section_idx == 3 {
+            buf = merged_tls
+        }
+        let status = { apply_reloc(&rel, rel_name, base, buf, &symbols, data_va_gap, aligned_tls_size) }
+        if status != ok { return status }
+        if rel.kind == be_ferro_types.abs32_reloc() && rel.section_idx == 1 {
+            { let _ = list.append[u64](&mut abs32_sites, rel.offset) }
+        }
+        if rel.kind == be_ferro_types.addr64_reloc() && rel.section_idx == 2 {
+            { let _ = list.append[u64](&mut addr64_sites, rel.offset) }
+        }
+        i += 1 as usize
+    }
+
+    // ---- Apply relocations: runtime object. ----
+    i = 0
+    while i < runtime_relocs {
+        let rel = { be_ferro_types.relocation_at(runtime, i) }
+        let rel_name = { be_ferro_types.relocation_symbol(runtime, &rel) }
+        if rel.section_idx == 3 && rel.kind != be_ferro_types.secrel32_reloc() && rel.kind != be_ferro_types.tpoff32_reloc() {
+            return failed
+        }
+        mut buf = { mem.raw_slice[u8](text_addr + prog_text_size as usize, (text_total - prog_text_size) as usize) }
+        if rel.section_idx == 2 {
+            buf = { mem.raw_slice[u8](data_addr + prog_data_size as usize, (merged_data_size - prog_data_size) as usize) }
+        } else if rel.section_idx == 3 {
+            buf = { mem.raw_slice[u8](tls_addr + rt_tls_base as usize, (merged_tls_size - rt_tls_base) as usize) }
+        }
+        let base = if rel.section_idx == 1 {
+            prog_text_size
+        } else if rel.section_idx == 2 {
+            data_base + prog_data_size
+        } else {
+            rt_tls_base
+        }
+        let status = { apply_reloc(&rel, rel_name, base, buf, &symbols, data_va_gap, aligned_tls_size) }
+        if status != ok { return status }
+        if rel.kind == be_ferro_types.abs32_reloc() && rel.section_idx == 1 {
+            { let _ = list.append[u64](&mut abs32_sites, prog_text_size + rel.offset) }
+        }
+        if rel.kind == be_ferro_types.addr64_reloc() && rel.section_idx == 2 {
+            // Merged-.data-relative offset: the executable writers patch at
+            // `data_file_off + site`, so the site must not include the merged
+            // text length.
+            { let _ = list.append[u64](&mut addr64_sites, prog_data_size + rel.offset) }
+        }
+        i += 1 as usize
+    }
+
+    // ---- Publish the image. ----
+    image.bss_size = merged_bss_size
+    image.tls_zero_fill_size = merged_tbss_size
+    image.tls_alignment = tls_alignment
+    image.tls_index_offset = tls_index_offset
+    image.import_desc_addr = import_desc_addr
+    image.import_desc_size = import_desc_size
+    { be_ferro_types.set_image_symbols(image, symbols) }
+    image.thunks_data = import_thunks.data
+    image.thunks_len = import_thunks.len
+    image.thunks_capacity = import_thunks.capacity
+    image.abs32_data = abs32_sites.data
+    image.abs32_len = abs32_sites.len
+    image.abs32_capacity = abs32_sites.capacity
+    image.addr64_data = addr64_sites.data
+    image.addr64_len = addr64_sites.len
+    image.addr64_capacity = addr64_sites.capacity
+    return ok
+}
+
+struct BuiltBlock {
+    addr: usize,
+    len: usize,
+}
+
+// Lay out, fill, and wire the PE import block; also fill the import thunks
+// into merged .text and record them. Returns the block's storage.
+fn build_import_block(
+    import_names: &be_ferro_types.NameTable,
+    import_dlls: &list.List[u8],
+    block_merged_base: u64,
+    data_base: u64,
+    pe_text_base: u64,
+    pe_data_vaddr: u64,
+    stub_offsets: &be_ferro_types.NameTable,
+    merged_text: []u8,
+    import_thunks: &mut list.List[be_ferro_types.ImportThunk],
+    desc_addr_out: &mut u64,
+    desc_size_out: &mut u64,
+) -> BuiltBlock {
+    let import_count = { be_ferro_types.table_len(import_names) }
+    mut counts0: usize = 0
+    mut counts1: usize = 0
+    mut d: usize = 0
+    while d < import_dlls.len {
+        let dll = { list.get[u8](import_dlls, d) }
+        if be_ferro_types.dll_slot(dll) == 0 {
+            counts0 = counts0 + 1
+        } else {
+            counts1 = counts1 + 1
+        }
+        d += 1 as usize
+    }
+    let used_dlls: usize = (if counts0 > 0 { 1 as usize } else { 0 as usize }) + (if counts1 > 0 { 1 as usize } else { 0 as usize })
+
+    // ---- Pass 1: layout. ----
+    mut iat_off0: u64 = 0
+    mut iat_off1: u64 = 0
+    mut int_off0: u64 = 0
+    mut int_off1: u64 = 0
+    mut dll_name_off0: u64 = 0
+    mut dll_name_off1: u64 = 0
+    mut name_entry_off = { list.new[u64]() }
+    mut o: u64 = 0
+    if counts0 > 0 {
+        iat_off0 = o
+        o = o + (counts0 as u64 + 1) * 8
+        int_off0 = o
+        o = o + (counts0 as u64 + 1) * 8
+    }
+    if counts1 > 0 {
+        iat_off1 = o
+        o = o + (counts1 as u64 + 1) * 8
+        int_off1 = o
+        o = o + (counts1 as u64 + 1) * 8
+    }
+    mut n: usize = 0
+    while n < import_count {
+        let name = { be_ferro_types.table_simple_name(import_names, n) }
+        { let _ = list.append[u64](&mut name_entry_off, o) }
+        o = o + 2 + name.len as u64 + 1
+        if o % 2 != 0 {
+            // The next hint/name entry starts 2-aligned.
+            o = o + 1
+        }
+        n += 1 as usize
+    }
+    if counts0 > 0 {
+        dll_name_off0 = o
+        o = o + be_ferro_types.dll_name(be_ferro_types.kernel32_import()).len as u64 + 1
+    }
+    if counts1 > 0 {
+        dll_name_off1 = o
+        o = o + be_ferro_types.dll_name(be_ferro_types.ntdll_import()).len as u64 + 1
+    }
+    // Descriptors hold u32s: 4-align.
+    o = align_up_u64(o, 4)
+    let desc_array_off = o
+    o = o + (used_dlls as u64 + 1) * 20
+
+    // ---- Pass 2: fill. ----
+    let block_addr = { mem.alloc(o as usize) }
+    { zero_bytes(block_addr, o as usize) }
+    let block = { mem.raw_slice[u8](block_addr, o as usize) }
+
+    if counts0 > 0 {
+        let dll_name = be_ferro_types.dll_name(be_ferro_types.kernel32_import())
+        { copy_bytes_at(block_addr, dll_name_off0, dll_name) }
+    }
+    if counts1 > 0 {
+        let dll_name = be_ferro_types.dll_name(be_ferro_types.ntdll_import())
+        { copy_bytes_at(block_addr, dll_name_off1, dll_name) }
+    }
+
+    mut slot0: usize = 0
+    mut slot1: usize = 0
+    n = 0
+    while n < import_count {
+        let name = { be_ferro_types.table_simple_name(import_names, n) }
+        let dll = { list.get[u8](import_dlls, n) }
+        let slot_zero = be_ferro_types.dll_slot(dll) == 0
+        let k: usize = if slot_zero { slot0 } else { slot1 }
+        if slot_zero {
+            slot0 = slot0 + 1
+        } else {
+            slot1 = slot1 + 1
+        }
+        let iat_off = if slot_zero { iat_off0 } else { iat_off1 }
+        let int_off = if slot_zero { int_off0 } else { int_off1 }
+        let name_entry = { list.get[u64](&name_entry_off, n) }
+        let name_rva = pe_data_vaddr + (block_merged_base + name_entry - data_base)
+        { write_u64(block, iat_off as usize + k * 8, name_rva) }
+        { write_u64(block, int_off as usize + k * 8, name_rva) }
+        // hint (2 bytes, 0) + name + NUL — hint and NUL already zero.
+        { copy_bytes_at(block_addr, name_entry + 2, name) }
+        n += 1 as usize
+    }
+
+    mut desc_i: usize = 0
+    if counts0 > 0 {
+        let base = desc_array_off + desc_i as u64 * 20
+        desc_i = desc_i + 1
+        { write_u32(block, base as usize, (pe_data_vaddr + (block_merged_base + int_off0 - data_base)) as u32) }
+        // TimeDateStamp and ForwarderChain stay zero.
+        { write_u32(block, (base + 12) as usize, (pe_data_vaddr + (block_merged_base + dll_name_off0 - data_base)) as u32) }
+        { write_u32(block, (base + 16) as usize, (pe_data_vaddr + (block_merged_base + iat_off0 - data_base)) as u32) }
+    }
+    if counts1 > 0 {
+        let base = desc_array_off + desc_i as u64 * 20
+        { write_u32(block, base as usize, (pe_data_vaddr + (block_merged_base + int_off1 - data_base)) as u32) }
+        { write_u32(block, (base + 12) as usize, (pe_data_vaddr + (block_merged_base + dll_name_off1 - data_base)) as u32) }
+        { write_u32(block, (base + 16) as usize, (pe_data_vaddr + (block_merged_base + iat_off1 - data_base)) as u32) }
+    }
+    // The all-zero terminator descriptor is already zero.
+    desc_addr_out.* = block_merged_base + desc_array_off
+    desc_size_out.* = (used_dlls as u64 + 1) * 20
+
+    // Fill import thunks (`jmp [rip+disp32]` into the owning DLL's IAT
+    // slot): each thunk is the 6 bytes `ff 25 disp32`.
+    slot0 = 0
+    slot1 = 0
+    n = 0
+    while n < import_count {
+        let name = { be_ferro_types.table_simple_name(import_names, n) }
+        let dll = { list.get[u8](import_dlls, n) }
+        let slot_zero = be_ferro_types.dll_slot(dll) == 0
+        let k: usize = if slot_zero { slot0 } else { slot1 }
+        if slot_zero {
+            slot0 = slot0 + 1
+        } else {
+            slot1 = slot1 + 1
+        }
+        let iat_off = if slot_zero { iat_off0 } else { iat_off1 }
+        let name_entry = { list.get[u64](&name_entry_off, n) }
+        let thunk_off = { be_ferro_types.table_get_stub(stub_offsets, name) }
+        let iat_slot_merged = block_merged_base + iat_off + k as u64 * 8
+        let iat_slot_rva = pe_data_vaddr + (iat_slot_merged - data_base)
+        let thunk_rva = pe_text_base + thunk_off
+        // disp for jmp [rip+disp]: target RIP-relative = iat_slot_rva - (thunk_rva + 6)
+        let disp = iat_slot_rva as i64 - (thunk_rva + 6) as i64
+        merged_text[thunk_off as usize] = 0xff
+        merged_text[thunk_off as usize + 1] = 0x25
+        { write_u32(merged_text, thunk_off as usize + 2, disp as u32) }
+        let name_addr = unsafe { (&name[0]) as usize }
+        let thunk = be_ferro_types.ImportThunk{
+            .name_start = (name_addr - import_names.bytes_data) as u32,
+            .name_len = name.len as u32,
+            .rva = thunk_off,
+            .thunk_addr = thunk_off,
+            .iat_slot_addr = iat_slot_merged,
+            .name_entry_addr = block_merged_base + name_entry,
+        }
+        let src = unsafe { (&thunk) as usize }
+        { let _ = list.append_raw(import_thunks, src) }
+        n += 1 as usize
+    }
+
+    let built = BuiltBlock{ .addr = block_addr, .len = o as usize }
+    return built
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn add_test_section(obj: &mut be_ferro_types.Object, name: String, alignment: u64, content: []u8) {
+    let name_start = { intern(obj, name) }
+    let content_addr: usize = if content.len > 0 { unsafe { (&content[0]) as usize } } else { 0 as usize }
+    let sec = be_ferro_types.Section{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .offset = 0,
+        .size = content.len as u64,
+        .flags = 0,
+        .section_type = 0,
+        .alignment = alignment,
+        .content_data = content_addr,
+        .content_len = content.len as usize,
+    }
+    let src = unsafe { (&sec) as usize }
+    mut sections = { be_ferro_types.sections_of(&obj.*) }
+    { let _ = list.append_raw(&mut sections, src) }
+    { be_ferro_types.set_sections(obj, sections) }
+}
+
+// A NOBITS section (.bss/.tbss): a size without file content.
+fn add_test_nobits(obj: &mut be_ferro_types.Object, name: String, alignment: u64, size: u64) {
+    let name_start = { intern(obj, name) }
+    let sec = be_ferro_types.Section{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .offset = 0,
+        .size = size,
+        .flags = 0,
+        .section_type = 8,
+        .alignment = alignment,
+        .content_data = 0,
+        .content_len = 0,
+    }
+    let src = unsafe { (&sec) as usize }
+    mut sections = { be_ferro_types.sections_of(&obj.*) }
+    { let _ = list.append_raw(&mut sections, src) }
+    { be_ferro_types.set_sections(obj, sections) }
+}
+
+fn add_test_symbol(obj: &mut be_ferro_types.Object, name: String, section: String, value: u64, size: u64, binding: u8) {
+    let name_start = { intern(obj, name) }
+    let section_start = { intern(obj, section) }
+    let has_section: u8 = if section.len == 0 { 0 as u8 } else { 1 as u8 }
+    let sym = be_ferro_types.Symbol{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .has_section = has_section,
+        .section_start = section_start,
+        .section_len = section.len as u32,
+        .value = value,
+        .size = size,
+        .binding = binding,
+    }
+    let src = unsafe { (&sym) as usize }
+    mut symbols = { be_ferro_types.symbols_of(&obj.*) }
+    { let _ = list.append_raw(&mut symbols, src) }
+    { be_ferro_types.set_symbols(obj, symbols) }
+}
+
+fn add_test_relocation(obj: &mut be_ferro_types.Object, section_idx: u16, offset: u64, symbol: String, kind: u8, addend: i64) {
+    let name_start = { intern(obj, symbol) }
+    let rel = be_ferro_types.Relocation{
+        .section_idx = section_idx,
+        .offset = offset,
+        .symbol_start = name_start,
+        .symbol_len = symbol.len as u32,
+        .kind = kind,
+        .addend = addend,
+    }
+    let src = unsafe { (&rel) as usize }
+    mut relocations = { be_ferro_types.relocations_of(&obj.*) }
+    { let _ = list.append_raw(&mut relocations, src) }
+    { be_ferro_types.set_relocations(obj, relocations) }
+}
+
+fn filled_bytes(value: u8, len: usize) -> []u8 {
+    let addr = { mem.alloc(len) }
+    let bytes = { mem.raw_slice[u8](addr, len) }
+    mut i: usize = 0
+    while i < len {
+        bytes[i] = value
+        i += 1 as usize
+    }
+    return bytes
+}
+
+test "apply relocations merges sections and applies PC32 + ADDR64" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut program = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut program, ".text", 16, "HIJK") }
+        { add_test_section(&mut program, ".data", 8, "12345678") }
+        { add_test_section(&mut program, ".bss", 8, "") }
+        { add_test_symbol(&mut program, "_main", ".text", 0, 4, be_ferro_types.global_binding()) }
+        { add_test_symbol(&mut program, "__g0", ".data", 0, 8, be_ferro_types.global_binding()) }
+        { add_test_symbol(&mut program, "puts", "", 0, 0, be_ferro_types.global_binding()) }
+        { add_test_relocation(&mut program, 1, 0, "puts", be_ferro_types.pc32_reloc(), -4) }
+        { add_test_relocation(&mut program, 2, 0, "__g0", be_ferro_types.addr64_reloc(), 0) }
+
+        mut runtime = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut runtime, ".text", 16, "xy") }
+        { add_test_section(&mut runtime, ".data", 8, "") }
+        { add_test_symbol(&mut runtime, "puts", ".text", 0, 2, be_ferro_types.global_binding()) }
+
+        mut resolved = be_ferro_types.new_resolved_symbols()
+        let status = { be_ferro_resolver.resolve_symbols(&program, &runtime, be_ferro_types.linux_target(), &mut resolved) }
+        let want_ok = { be_ferro_types.ok_error() }
+        assert(status == want_ok)
+
+        mut image = be_ferro_types.new_merged_image()
+        let applied = { apply_relocations(&program, &runtime, &resolved, be_ferro_types.linux_target(), &mut image) }
+        assert(applied == want_ok)
+
+        // Merged layout: .text = 4 + 2 = 6 bytes; .data = 8 bytes. The ELF
+        // gap is 4096 - (64 + 2*56) - 6 = 3914.
+        let text = { be_ferro_types.image_text(&image) }
+        let data = { be_ferro_types.image_data(&image) }
+        assert(text.len as usize == 6)
+        assert(data.len as usize == 8)
+
+        // puts resolves to runtime .text offset 0 => merged address 4.
+        // PC32: S(4) + A(-4) - P(0) = 0.
+        assert(text[0] == 0)
+        assert(text[1] == 0)
+        assert(text[2] == 0)
+        assert(text[3] == 0)
+
+        // __g0 ADDR64: 6 + gap 3914 = 3920 (0x0f50).
+        assert(data[0] == 0x50)
+        assert(data[1] == 0x0f)
+        assert(data[2] == 0)
+        assert(data[3] == 0)
+
+        let symbols = { be_ferro_types.image_symbols(&image) }
+        mut addr = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+        let found = { be_ferro_types.table_find_symbol(&symbols, "__g0", &mut addr) }
+        assert(found)
+        assert(addr.section == be_ferro_types.data_section())
+        assert(addr.value == 6)
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "TLS merge preserves template data, zero fill, and TPOFF32 offsets" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut program = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut program, ".text", 16, filled_bytes(0, 8)) }
+        { add_test_section(&mut program, ".data", 8, "") }
+        { add_test_section(&mut program, ".tdata", 8, filled_bytes(0x11, 8)) }
+        { add_test_nobits(&mut program, ".tbss", 8, 8) }
+        { add_test_symbol(&mut program, "init", ".tdata", 0, 8, be_ferro_types.local_binding()) }
+        { add_test_symbol(&mut program, "zero", ".tbss", 0, 8, be_ferro_types.local_binding()) }
+        { add_test_relocation(&mut program, 1, 0, "zero", be_ferro_types.tpoff32_reloc(), 0) }
+        { add_test_relocation(&mut program, 1, 4, "rt_zero", be_ferro_types.tpoff32_reloc(), 0) }
+
+        mut runtime = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut runtime, ".text", 16, "") }
+        { add_test_section(&mut runtime, ".data", 8, "") }
+        { add_test_section(&mut runtime, ".tdata", 8, filled_bytes(0x22, 8)) }
+        { add_test_nobits(&mut runtime, ".tbss", 8, 16) }
+        { add_test_symbol(&mut runtime, "rt_init", ".tdata", 0, 8, be_ferro_types.local_binding()) }
+        { add_test_symbol(&mut runtime, "rt_zero", ".tbss", 0, 8, be_ferro_types.local_binding()) }
+
+        mut resolved = be_ferro_types.new_resolved_symbols()
+        mut image = be_ferro_types.new_merged_image()
+        let want_ok = { be_ferro_types.ok_error() }
+        let applied = { apply_relocations(&program, &runtime, &resolved, be_ferro_types.linux_target(), &mut image) }
+        assert(applied == want_ok)
+
+        // Total TLS = 16 initialized + 24 zero-filled = 40 bytes. Both zero
+        // symbols point into the zero-fill tail, not into process-global .bss.
+        let tls = { be_ferro_types.image_tls(&image) }
+        assert(tls.len as usize == 16)
+        assert(image.tls_zero_fill_size == 24)
+        assert(tls[0] == 0x11)
+        assert(tls[8] == 0x22)
+
+        let text = { be_ferro_types.image_text(&image) }
+        // zero: merged address 16; TPOFF32 = 16 - 40 = -24.
+        assert(text[0] == 0xe8)
+        assert(text[1] == 0xff)
+        assert(text[2] == 0xff)
+        assert(text[3] == 0xff)
+        // rt_zero: merged address 24; TPOFF32 = 24 - 40 = -16.
+        assert(text[4] == 0xf0)
+        assert(text[5] == 0xff)
+
+        let symbols = { be_ferro_types.image_symbols(&image) }
+        mut addr = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+        let zero_found = { be_ferro_types.table_find_symbol(&symbols, "zero", &mut addr) }
+        assert(zero_found)
+        assert(addr.value == 16)
+        let rt_found = { be_ferro_types.table_find_symbol(&symbols, "rt_zero", &mut addr) }
+        assert(rt_found)
+        assert(addr.value == 24)
+        assert(addr.section == be_ferro_types.tls_section())
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "SECREL32 accepts only TLS symbols and writes template offsets" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut symbols = { be_ferro_types.new_symbol_map() }
+        { be_ferro_types.table_put_symbol(&mut symbols, "panic_stage", be_ferro_types.tls_section(), 16) }
+        { be_ferro_types.table_put_symbol(&mut symbols, "ordinary", be_ferro_types.data_section(), 32) }
+
+        let buf_addr = { mem.alloc(4) }
+        { zero_bytes(buf_addr, 4) }
+        let buf = { mem.raw_slice[u8](buf_addr, 4) }
+        let rel = be_ferro_types.Relocation{
+            .section_idx = 1,
+            .offset = 0,
+            .symbol_start = 0,
+            .symbol_len = 11,
+            .kind = be_ferro_types.secrel32_reloc(),
+            .addend = 0,
+        }
+        let status = { apply_reloc(&rel, "panic_stage", 0, buf, &symbols, 0, 40) }
+        let want_ok = { be_ferro_types.ok_error() }
+        assert(status == want_ok)
+        assert(buf[0] == 16)
+        assert(buf[1] == 0)
+        assert(buf[2] == 0)
+        assert(buf[3] == 0)
+
+        let bad_kind = be_ferro_types.Relocation{
+            .section_idx = 1,
+            .offset = 0,
+            .symbol_start = 0,
+            .symbol_len = 11,
+            .kind = be_ferro_types.pc32_reloc(),
+            .addend = 0,
+        }
+        let rejected = { apply_reloc(&bad_kind, "panic_stage", 0, buf, &symbols, 0, 40) }
+        let want_failed = { be_ferro_types.relocation_failed_error() }
+        assert(rejected == want_failed)
+        let bad_target = be_ferro_types.Relocation{
+            .section_idx = 1,
+            .offset = 0,
+            .symbol_start = 0,
+            .symbol_len = 9,
+            .kind = be_ferro_types.secrel32_reloc(),
+            .addend = 0,
+        }
+        let rejected_target = { apply_reloc(&bad_target, "ordinary", 0, buf, &symbols, 0, 40) }
+        assert(rejected_target == want_failed)
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "merging program objects rebases and namespaces collisions" {
+    let baseline = mem.allocation_count()
+    region work {
+        let want_ok = { be_ferro_types.ok_error() }
+        // Object 0 defines _main and _shared; object 1 defines a colliding
+        // _main (renamed) and references _shared externally.
+        mut objects = { list.new[be_ferro_types.Object]() }
+        mut first = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut first, ".text", 16, "abcd") }
+        { add_test_section(&mut first, ".data", 8, "") }
+        { add_test_symbol(&mut first, "_main", ".text", 0, 2, be_ferro_types.global_binding()) }
+        { add_test_symbol(&mut first, "_shared", ".text", 2, 2, be_ferro_types.global_binding()) }
+        { let _ = list.append[be_ferro_types.Object](&mut objects, first) }
+        mut second = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut second, ".text", 16, "efgh") }
+        { add_test_section(&mut second, ".data", 8, "") }
+        { add_test_symbol(&mut second, "_main", ".text", 0, 2, be_ferro_types.global_binding()) }
+        { add_test_symbol(&mut second, "_shared", "", 0, 0, be_ferro_types.global_binding()) }
+        { add_test_relocation(&mut second, 1, 0, "_shared", be_ferro_types.pc32_reloc(), -4) }
+        { let _ = list.append[be_ferro_types.Object](&mut objects, second) }
+
+        mut merged = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        let status = { merge_program_objects(objects, &mut merged) }
+        assert(status == want_ok)
+
+        let text = { be_ferro_types.text_of(&merged) }
+        assert(text.len as usize == 8)
+        let symbols = { be_ferro_types.symbols_of(&merged) }
+        assert(symbols.len == 4)
+        let sym0 = { be_ferro_types.symbol_at(&merged, 0) }
+        let name0 = { be_ferro_types.symbol_name(&merged, &sym0) }
+        assert(string_eq(name0, "_main"))
+        assert(sym0.value == 0)
+        let sym1 = { be_ferro_types.symbol_at(&merged, 1) }
+        let name1 = { be_ferro_types.symbol_name(&merged, &sym1) }
+        assert(string_eq(name1, "_shared"))
+        assert(sym1.value == 2)
+        let sym2 = { be_ferro_types.symbol_at(&merged, 2) }
+        let name2 = { be_ferro_types.symbol_name(&merged, &sym2) }
+        assert(string_eq(name2, "1$_main"))
+        assert(sym2.value == 4)
+        assert(sym2.has_section != 0)
+
+        // The undefined _shared reference keeps its spelling; its relocation
+        // is rebased into the concatenated .text.
+        let relocs = { be_ferro_types.relocations_of(&merged) }
+        assert(relocs.len == 1)
+        let rel = { be_ferro_types.relocation_at(&merged, 0) }
+        let rel_name = { be_ferro_types.relocation_symbol(&merged, &rel) }
+        assert(string_eq(rel_name, "_shared"))
+        assert(rel.offset == 4)
+
+        // Resolution treats _shared as program-defined.
+        mut runtime = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut runtime, ".text", 16, "") }
+        { add_test_section(&mut runtime, ".data", 8, "") }
+        mut resolved = be_ferro_types.new_resolved_symbols()
+        let resolve_status = { be_ferro_resolver.resolve_symbols(&merged, &runtime, be_ferro_types.linux_target(), &mut resolved) }
+        assert(resolve_status == want_ok)
+        let undefined_names = { be_ferro_types.resolved_undefined(&resolved) }
+        let undefined_len = { be_ferro_types.table_len(&undefined_names) }
+        assert(undefined_len == 0)
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "merging canonical archives concatenates text, data, and TLS" {
+    let baseline = mem.allocation_count()
+    region work {
+        let want_ok = { be_ferro_types.ok_error() }
+        mut archives = { list.new[be_ferro_types.Object]() }
+        mut first = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut first, ".text", 16, "ab") }
+        { add_test_section(&mut first, ".data", 8, "12") }
+        { add_test_section(&mut first, ".tls", 8, filled_bytes(0x11, 4)) }
+        { add_test_symbol(&mut first, "first_fn", ".text", 0, 2, be_ferro_types.global_binding()) }
+        { add_test_symbol(&mut first, "local_v", ".data", 0, 2, be_ferro_types.local_binding()) }
+        { let _ = list.append[be_ferro_types.Object](&mut archives, first) }
+        mut second = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { add_test_section(&mut second, ".text", 16, "cd") }
+        { add_test_section(&mut second, ".data", 8, "34") }
+        { add_test_section(&mut second, ".tls", 8, filled_bytes(0x22, 4)) }
+        { add_test_symbol(&mut second, "second_fn", ".text", 0, 2, be_ferro_types.global_binding()) }
+        { add_test_symbol(&mut second, "local_v", ".data", 0, 2, be_ferro_types.local_binding()) }
+        { let _ = list.append[be_ferro_types.Object](&mut archives, second) }
+
+        mut merged = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        let status = { merge_canonical_archives(archives, &mut merged) }
+        assert(status == want_ok)
+
+        let text = { be_ferro_types.text_of(&merged) }
+        assert(text.len as usize == 4)
+        let data = { be_ferro_types.data_of(&merged) }
+        assert(data.len as usize == 4)
+        let tls = { be_ferro_types.tls_of(&merged) }
+        // Each archive's TLS starts 8-aligned, so a 4-byte template is
+        // followed by 4 bytes of padding.
+        assert(tls.len as usize == 12)
+        let tls0 = { list.get[u8](&tls, 0) }
+        assert(tls0 == 0x11)
+        let tls8 = { list.get[u8](&tls, 8) }
+        assert(tls8 == 0x22)
+
+        // Colliding local names are namespaced per archive; public names stay.
+        let symbols = { be_ferro_types.symbols_of(&merged) }
+        assert(symbols.len == 4)
+        let sym0 = { be_ferro_types.symbol_at(&merged, 0) }
+        let name0 = { be_ferro_types.symbol_name(&merged, &sym0) }
+        assert(string_eq(name0, "first_fn"))
+        let sym2 = { be_ferro_types.symbol_at(&merged, 2) }
+        let name2 = { be_ferro_types.symbol_name(&merged, &sym2) }
+        assert(string_eq(name2, "second_fn"))
+        let sym3 = { be_ferro_types.symbol_at(&merged, 3) }
+        let name3 = { be_ferro_types.symbol_name(&merged, &sym3) }
+        assert(string_eq(name3, "1$local_v"))
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+fn zero_bytes(address: usize, len: usize) {
+    if len == 0 { return }
+    let bytes = { mem.raw_slice[u8](address, len) }
+    let total = bytes.len as usize
+    mut i: usize = 0
+    while i < total {
+        bytes[i] = 0
+        i += 1 as usize
+    }
+}

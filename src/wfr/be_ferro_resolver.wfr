@@ -1,0 +1,257 @@
+// Ferro symbol resolution: every undefined program symbol is matched against
+// the runtime archive's definitions (first definition wins there too), against
+// definitions from sibling program objects, or classified as an OS import.
+// Names that remain unresolved and are not imports are link errors.
+
+import be_ferro_types
+import lib::list
+import lib::mem
+import lib::string_builder
+
+// Resolve `program`'s undefined symbols against `runtime`. On success
+// `out`'s resolved table maps each undefined name to its runtime definition;
+// on UndefinedSymbol the undefined table still lists every unresolved name in
+// discovery order.
+fn resolve_symbols(
+    program: &be_ferro_types.Object,
+    runtime: &be_ferro_types.Object,
+    target: u8,
+    out: &mut be_ferro_types.ResolvedSymbols,
+) -> u8 {
+    // Map of runtime-defined symbols: name → (section, value).
+    let runtime_defined = { collect_runtime_defined(runtime) }
+
+    // Separate-object builds leave a symbol undefined in every module that
+    // references it, while exactly one program input defines it. Those
+    // references are already satisfied by the combined program and must not
+    // be mistaken for runtime dependencies.
+    let program_defined = { collect_program_defined(program) }
+
+    let symbols = program.symbols_len
+    mut undefined_view = { be_ferro_types.resolved_undefined(&out.*) }
+    mut resolved_view = { be_ferro_types.resolved_map(&out.*) }
+    mut i: usize = 0
+    while i < symbols {
+        let sym = { be_ferro_types.symbol_at(program, i) }
+        let name = { be_ferro_types.symbol_name(program, &sym) }
+        // Skip the ELF STN_UNDEF null symbol (index 0, empty name).
+        if name.len == 0 {
+            i += 1 as usize
+            continue
+        }
+        if sym.has_section == 0 {
+            // PE's TLS index is synthesized by the relocation/layout stage;
+            // the loader initializes it before the process entry point.
+            let tls_index = string_eq(name, "_tls_index")
+            let windows = target == be_ferro_types.windows_target()
+            if windows && tls_index {
+                i += 1 as usize
+                continue
+            }
+            let known = { be_ferro_types.table_contains(&program_defined, name) }
+            if known {
+                i += 1 as usize
+                continue
+            }
+            mut addr = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+            let found = { be_ferro_types.table_find_symbol(&runtime_defined, name, &mut addr) }
+            if found {
+                be_ferro_types.table_put_symbol(&mut resolved_view, name, addr.section, addr.value)
+            } else {
+                be_ferro_types.table_append_name(&mut undefined_view, name)
+            }
+        }
+        i += 1 as usize
+    }
+    { be_ferro_types.set_resolved_undefined(out, undefined_view) }
+    { be_ferro_types.set_resolved_map(out, resolved_view) }
+
+    // Allow target OS imports to remain undefined: they are resolved via the
+    // platform import table (PE import directory on Windows) rather than the
+    // runtime archive. On Linux any remaining undefined symbol is a hard
+    // error.
+    let undefined_names = { be_ferro_types.resolved_undefined(&out.*) }
+    let undefined_count = { be_ferro_types.table_len(&undefined_names) }
+    mut has_unresolved = false
+    mut j: usize = 0
+    while j < undefined_count {
+        let name = { be_ferro_types.table_simple_name(&undefined_names, j) }
+        if !be_ferro_types.is_os_import(name, target) {
+            has_unresolved = true
+        }
+        j += 1 as usize
+    }
+    if has_unresolved {
+        return be_ferro_types.undefined_symbol_error()
+    }
+    return be_ferro_types.ok_error()
+}
+
+// Map of runtime-defined symbols: name → (section tag, value). First
+// definition wins; Tungsten does not emit duplicate symbols.
+fn collect_runtime_defined(runtime: &be_ferro_types.Object) -> be_ferro_types.NameTable {
+    let symbols = runtime.symbols_len
+    mut i: usize = 0
+    mut map = { be_ferro_types.new_symbol_map() }
+    while i < symbols {
+        let sym = { be_ferro_types.symbol_at(runtime, i) }
+        if sym.has_section != 0 {
+            let name = { be_ferro_types.symbol_name(runtime, &sym) }
+            let tag = { section_tag_of(runtime, &sym) }
+            be_ferro_types.table_put_symbol(&mut map, name, tag, sym.value)
+        }
+        i += 1 as usize
+    }
+    return map
+}
+
+// Set of names defined by the combined program object.
+fn collect_program_defined(program: &be_ferro_types.Object) -> be_ferro_types.NameTable {
+    let symbols = program.symbols_len
+    mut i: usize = 0
+    mut set = { be_ferro_types.new_name_set() }
+    while i < symbols {
+        let sym = { be_ferro_types.symbol_at(program, i) }
+        if sym.has_section != 0 {
+            let name = { be_ferro_types.symbol_name(program, &sym) }
+            be_ferro_types.table_add_name(&mut set, name)
+        }
+        i += 1 as usize
+    }
+    return set
+}
+
+// Tag for a defined symbol's section: text, data, initialized TLS, or the
+// TLS zero-fill.
+fn section_tag_of(obj: &be_ferro_types.Object, sym: &be_ferro_types.Symbol) -> u8 {
+    let name = { be_ferro_types.symbol_name(obj, sym) }
+    if string_eq(name, ".data") { return be_ferro_types.data_section() }
+    if string_eq(name, ".tls") { return be_ferro_types.tls_section() }
+    if string_eq(name, ".tls$") { return be_ferro_types.tls_section() }
+    if string_eq(name, ".tdata") { return be_ferro_types.tls_section() }
+    if string_eq(name, ".tbss") { return be_ferro_types.tbss_section() }
+    return be_ferro_types.text_section()
+}
+
+test "resolver matches undefined names against the runtime" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut program = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        mut runtime = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { append_symbol(&mut program, "_main", ".text", 0, 4, be_ferro_types.global_binding()) }
+        { append_symbol(&mut program, "puts", "", 0, 0, be_ferro_types.global_binding()) }
+        { append_symbol(&mut runtime, "puts", ".text", 0, 2, be_ferro_types.global_binding()) }
+
+        mut resolved = be_ferro_types.new_resolved_symbols()
+        let status = { resolve_symbols(&program, &runtime, be_ferro_types.linux_target(), &mut resolved) }
+        let want_ok = { be_ferro_types.ok_error() }
+        assert(status == want_ok)
+        let map = { be_ferro_types.resolved_map(&resolved) }
+        let map_len = { be_ferro_types.table_len(&map) }
+        assert(map_len == 1)
+        mut addr = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+        let found = { be_ferro_types.table_find_symbol(&map, "puts", &mut addr) }
+        assert(found)
+        assert(addr.section == be_ferro_types.text_section())
+        assert(addr.value == 0)
+        let undefined_names = { be_ferro_types.resolved_undefined(&resolved) }
+        let undefined_len = { be_ferro_types.table_len(&undefined_names) }
+        assert(undefined_len == 0)
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "resolver reports undefined names and sibling definitions" {
+    let baseline = mem.allocation_count()
+    region work {
+        // _shared is undefined in one module and defined by a sibling: the
+        // combined program satisfies it without the runtime.
+        mut program = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { append_symbol(&mut program, "_main", ".text", 0, 4, be_ferro_types.global_binding()) }
+        { append_symbol(&mut program, "_shared", "", 0, 0, be_ferro_types.global_binding()) }
+        { append_symbol(&mut program, "_shared", ".text", 4, 2, be_ferro_types.global_binding()) }
+        mut runtime = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { append_symbol(&mut runtime, "other", ".text", 0, 2, be_ferro_types.global_binding()) }
+
+        mut resolved = be_ferro_types.new_resolved_symbols()
+        let status = { resolve_symbols(&program, &runtime, be_ferro_types.linux_target(), &mut resolved) }
+        let want_ok = { be_ferro_types.ok_error() }
+        assert(status == want_ok)
+        let map = { be_ferro_types.resolved_map(&resolved) }
+        let map_len = { be_ferro_types.table_len(&map) }
+        assert(map_len == 0)
+        let undefined_names = { be_ferro_types.resolved_undefined(&resolved) }
+        let undefined_len = { be_ferro_types.table_len(&undefined_names) }
+        assert(undefined_len == 0)
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "resolver leaves Windows OS imports open and drops the TLS index" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut program = be_ferro_types.new_object(be_ferro_types.pe_coff_format(), 0, 0)
+        { append_symbol(&mut program, "_main", ".text", 0, 4, be_ferro_types.global_binding()) }
+        { append_symbol(&mut program, "GetStdHandle", "", 0, 0, be_ferro_types.global_binding()) }
+        { append_symbol(&mut program, "_tls_index", "", 0, 0, be_ferro_types.global_binding()) }
+        mut runtime = be_ferro_types.new_object(be_ferro_types.pe_coff_format(), 0, 0)
+
+        mut resolved = be_ferro_types.new_resolved_symbols()
+        let status = { resolve_symbols(&program, &runtime, be_ferro_types.windows_target(), &mut resolved) }
+        assert(status == be_ferro_types.ok_error())
+        let undefined_names = { be_ferro_types.resolved_undefined(&resolved) }
+        let undefined_len = { be_ferro_types.table_len(&undefined_names) }
+        assert(undefined_len == 1)
+        let name = { be_ferro_types.table_simple_name(&undefined_names, 0) }
+        assert(string_eq(name, "GetStdHandle"))
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+test "the same import stays undefined on Linux" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut program = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        { append_symbol(&mut program, "_main", ".text", 0, 4, be_ferro_types.global_binding()) }
+        { append_symbol(&mut program, "GetStdHandle", "", 0, 0, be_ferro_types.global_binding()) }
+        mut runtime = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+
+        mut resolved = be_ferro_types.new_resolved_symbols()
+        let status = { resolve_symbols(&program, &runtime, be_ferro_types.linux_target(), &mut resolved) }
+        assert(status == be_ferro_types.undefined_symbol_error())
+    }
+    assert(mem.allocation_count() == baseline)
+}
+
+fn append_symbol(
+    obj: &mut be_ferro_types.Object,
+    name: String,
+    section: String,
+    value: u64,
+    size: u64,
+    binding: u8,
+) {
+    let name_start = { intern(obj, name) }
+    let sym = be_ferro_types.Symbol{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .has_section = if section.len == 0 { 0 as u8 } else { 1 as u8 },
+        .section_start = { intern(obj, section) },
+        .section_len = section.len as u32,
+        .value = value,
+        .size = size,
+        .binding = binding,
+    }
+    let src = unsafe { (&sym) as usize }
+    mut symbols = { be_ferro_types.symbols_of(&obj.*) }
+    { let _ = list.append_raw(&mut symbols, src) }
+    { be_ferro_types.set_symbols(obj, symbols) }
+}
+
+fn intern(obj: &mut be_ferro_types.Object, text: String) -> u32 {
+    mut names = { be_ferro_types.names_of(&obj.*) }
+    let start = names.len
+    { let _ = string_builder.append(&mut names, text) }
+    { be_ferro_types.set_names(obj, names) }
+    return start as u32
+}
