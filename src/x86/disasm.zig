@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ferro_types = @import("../ferro_types.zig");
+const ferro_types = @import("../ferro/ferro_types.zig");
 const Object = ferro_types.Object;
 const Section = ferro_types.Section;
 const Relocation = ferro_types.Relocation;
@@ -19,7 +19,7 @@ const codegen = @import("codegen.zig");
 const ir = @import("../ir/ir.zig");
 const obj_elf = @import("../obj/obj_elf.zig");
 const obj_pe = @import("../obj/obj_pe.zig");
-const ferro = @import("../ferro.zig");
+const ferro = @import("../ferro/ferro.zig");
 const DecodedInstruction = check_codegen.DecodedInstruction;
 const decodeInstruction = check_codegen.decodeInstruction;
 

@@ -2,7 +2,7 @@ const std = @import("std");
 const ir = @import("../ir/ir.zig");
 const obj_elf = @import("../obj/obj_elf.zig");
 const obj_pe = @import("../obj/obj_pe.zig");
-const ferro = @import("../ferro.zig");
+const ferro = @import("../ferro/ferro.zig");
 const Allocator = std.mem.Allocator;
 
 pub const table_switch_symbol_prefix = "__wfr_switch_";

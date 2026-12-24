@@ -8,7 +8,7 @@ const std = @import("std");
 const api = @import("../api.zig");
 const ir = @import("ir.zig");
 const verify_ir = @import("verify_ir.zig");
-const ferro = @import("../ferro.zig");
+const ferro = @import("../ferro/ferro.zig");
 
 const Allocator = std.mem.Allocator;
 

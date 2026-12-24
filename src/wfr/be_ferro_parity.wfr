@@ -1,0 +1,305 @@
+// Ferro reader parity: every manifest case is re-read by the Wolframite
+// reader and dumped in the seed's record format. The combined dump must equal
+// tests/parity/ferro/expected.txt byte-for-byte.
+//
+// Manifest lines are `object <case_id> <path>` or `archive <case_id> <member>...`;
+// archive cases synthesize the same GNU ar container the seed producer builds
+// and then exercise the archive merge.
+
+import be_ferro_reader
+import be_ferro_types
+import lib::fs
+import lib::list
+import lib::mem
+import lib::string_builder
+
+// ---------------------------------------------------------------------------
+// Record assembly
+// ---------------------------------------------------------------------------
+
+fn put_text(out: &mut list.List[u8], text: String) -> bool {
+    let result = { string_builder.append(out, text) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn put_byte(out: &mut list.List[u8], value: u8) -> bool {
+    let result = { string_builder.append_byte(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn put_u64(out: &mut list.List[u8], value: u64) -> bool {
+    let result = { string_builder.append_u64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn put_i64(out: &mut list.List[u8], value: i64) -> bool {
+    let result = { string_builder.append_i64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn dump_object(out: &mut list.List[u8], obj: &be_ferro_types.Object) -> bool {
+    if !put_text(out, "wfr-ferro-object 1\n") { return false }
+    if !put_text(out, "format ") { return false }
+    if !put_text(out, be_ferro_types.format_name(obj.format)) { return false }
+    if !put_text(out, "\n") { return false }
+
+    if !put_text(out, "sections ") { return false }
+    if !put_u64(out, obj.sections_len as u64) { return false }
+    if !put_text(out, "\n") { return false }
+    mut i: usize = 0
+    while i < obj.sections_len {
+        let sec = list.read_at[be_ferro_types.Section](obj.sections_data, i)
+        let name = be_ferro_types.name_bytes(obj, sec.name_start, sec.name_len)
+        if !put_text(out, "section ") { return false }
+        if !put_u64(out, i as u64) { return false }
+        if !put_text(out, " ") { return false }
+        if !put_text(out, name) { return false }
+        if !put_text(out, " off=") { return false }
+        if !put_u64(out, sec.offset) { return false }
+        if !put_text(out, " size=") { return false }
+        if !put_u64(out, sec.size) { return false }
+        if !put_text(out, " flags=") { return false }
+        if !put_u64(out, sec.flags) { return false }
+        if !put_text(out, " type=") { return false }
+        if !put_u64(out, sec.section_type as u64) { return false }
+        if !put_text(out, " align=") { return false }
+        if !put_u64(out, sec.alignment) { return false }
+        if !put_text(out, " content=") { return false }
+        if !put_u64(out, sec.content_len as u64) { return false }
+        if !put_text(out, "\n") { return false }
+        i += 1 as usize
+    }
+
+    if !put_text(out, "symbols ") { return false }
+    if !put_u64(out, obj.symbols_len as u64) { return false }
+    if !put_text(out, "\n") { return false }
+    i = 0
+    while i < obj.symbols_len {
+        let sym = list.read_at[be_ferro_types.Symbol](obj.symbols_data, i)
+        let name = be_ferro_types.name_bytes(obj, sym.name_start, sym.name_len)
+        if !put_text(out, "symbol ") { return false }
+        if !put_u64(out, i as u64) { return false }
+        if !put_text(out, " ") { return false }
+        if !put_text(out, name) { return false }
+        if !put_text(out, " sec=") { return false }
+        if sym.has_section != 0 {
+            let sec_name = be_ferro_types.name_bytes(obj, sym.section_start, sym.section_len)
+            if !put_text(out, sec_name) { return false }
+        } else {
+            if !put_text(out, "-") { return false }
+        }
+        if !put_text(out, " value=") { return false }
+        if !put_u64(out, sym.value) { return false }
+        if !put_text(out, " size=") { return false }
+        if !put_u64(out, sym.size) { return false }
+        if !put_text(out, " binding=") { return false }
+        if !put_text(out, be_ferro_types.binding_name(sym.binding)) { return false }
+        if !put_text(out, "\n") { return false }
+        i += 1 as usize
+    }
+
+    if !put_text(out, "relocations ") { return false }
+    if !put_u64(out, obj.relocations_len as u64) { return false }
+    if !put_text(out, "\n") { return false }
+    i = 0
+    while i < obj.relocations_len {
+        let rel = list.read_at[be_ferro_types.Relocation](obj.relocations_data, i)
+        let sym_name = be_ferro_types.relocation_symbol(obj, &rel)
+        if !put_text(out, "reloc ") { return false }
+        if !put_u64(out, i as u64) { return false }
+        if !put_text(out, " sec=") { return false }
+        if !put_u64(out, rel.section_idx as u64) { return false }
+        if !put_text(out, " off=") { return false }
+        if !put_u64(out, rel.offset) { return false }
+        if !put_text(out, " sym=") { return false }
+        if !put_text(out, sym_name) { return false }
+        if !put_text(out, " kind=") { return false }
+        if !put_text(out, be_ferro_types.reloc_name(rel.kind)) { return false }
+        if !put_text(out, " addend=") { return false }
+        if !put_i64(out, rel.addend) { return false }
+        if !put_text(out, "\n") { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn put_status(out: &mut list.List[u8], status: u8) -> bool {
+    if !put_text(out, "wfr-ferro-object 1\nstatus ") { return false }
+    if !put_text(out, be_ferro_types.error_name(status)) { return false }
+    return put_text(out, "\n")
+}
+
+// ---------------------------------------------------------------------------
+// Manifest cases
+// ---------------------------------------------------------------------------
+
+fn next_token(line: []u8, pos: &mut usize, start: &mut usize, end: &mut usize) -> bool {
+    let total = line.len as usize
+    mut p = pos.*
+    while p < total && line[p] == ' ' { p += 1 as usize }
+    if p >= total {
+        pos.* = p
+        return false
+    }
+    let token_start = p
+    while p < total && line[p] != ' ' { p += 1 as usize }
+    start.* = token_start
+    end.* = p
+    pos.* = p
+    return true
+}
+
+fn run_object_case(out: &mut list.List[u8], case_id: []u8, path: []u8) -> bool {
+    if !put_text(out, "case ") { return false }
+    if !put_text(out, case_id) { return false }
+    if !put_text(out, " object\n") { return false }
+    mut obj = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+    let status = { be_ferro_reader.read_object(path, &mut obj) }
+    if status != be_ferro_types.ok_error() {
+        return put_status(out, status)
+    }
+    return dump_object(out, &obj)
+}
+
+// Append one `ar` member: a fixed ASCII header, the file bytes, and the
+// 2-byte-boundary pad.
+fn append_archive_member(buf: &mut list.List[u8], index: usize, member_path: []u8) -> bool {
+    mut member: []u8 = mem.raw_slice[u8](0, 0)
+    let read = { fs.slurp_file(member_path, &mut member) }
+    if match read { Ok(_) => false, Err(_) => true } { return false }
+
+    // Member name: "m<index>.o/" padded to 16 bytes.
+    if !put_text(buf, "m") { return false }
+    if !put_u64(buf, index as u64) { return false }
+    if !put_text(buf, ".o/") { return false }
+    let digits: usize = if index < 10 { 1 as usize } else if index < 100 { 2 as usize } else { 3 as usize }
+    mut pad: usize = 16 - (1 + digits + 3)
+    while pad > 0 {
+        if !put_byte(buf, ' ') { return false }
+        pad -= 1 as usize
+    }
+    // mtime, uid, gid, mode.
+    pad = 32
+    while pad > 0 {
+        if !put_byte(buf, ' ') { return false }
+        pad -= 1 as usize
+    }
+    // Size field: decimal, space-padded to 10 bytes.
+    let size_text = utoa(member.len as u64)
+    if !put_text(buf, size_text) { return false }
+    pad = 10 - size_text.len as usize
+    while pad > 0 {
+        if !put_byte(buf, ' ') { return false }
+        pad -= 1 as usize
+    }
+    if !put_text(buf, "`\n") { return false }
+
+    if !put_text(buf, member) { return false }
+    if (member.len as usize) % 2 == 1 { return put_byte(buf, '\n') }
+    return true
+}
+
+fn run_archive_case(out: &mut list.List[u8], case_id: []u8, line: []u8, pos: &mut usize) -> bool {
+    if !put_text(out, "case ") { return false }
+    if !put_text(out, case_id) { return false }
+    if !put_text(out, " archive\n") { return false }
+
+    mut archive = string_builder.new()
+    let opened = { put_text(&mut archive, "!<arch>\n") }
+    if !opened { return false }
+    mut index: usize = 0
+    mut start: usize = 0
+    mut end: usize = 0
+    mut more = { next_token(line, &mut pos.*, &mut start, &mut end) }
+    while more {
+        let member_path = line[start..end]
+        let appended = { append_archive_member(&mut archive, index, member_path) }
+        if !appended { return false }
+        index += 1 as usize
+        more = { next_token(line, &mut pos.*, &mut start, &mut end) }
+    }
+
+    let path = "zig-out/ferro_parity_wfr_tmp.a"
+    let archive_bytes = { string_builder.bytes(&archive) }
+    let written = { fs.write_file(path, archive_bytes) }
+    if match written { Ok(_) => false, Err(_) => true } { return false }
+
+    mut obj = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+    let status = { be_ferro_reader.read_archive_object(path, &mut obj) }
+    { let _ = fs.delete_file(path) }
+    if status != be_ferro_types.ok_error() {
+        return put_status(out, status)
+    }
+    return dump_object(out, &obj)
+}
+
+fn run_manifest(manifest_path: String, out: &mut list.List[u8]) -> bool {
+    mut manifest: []u8 = mem.raw_slice[u8](0, 0)
+    let read = { fs.slurp_file(manifest_path, &mut manifest) }
+    if match read { Ok(_) => false, Err(_) => true } { return false }
+
+    if !put_text(out, "wfr-ferro 1\n") { return false }
+    let total = manifest.len as usize
+    mut cursor: usize = 0
+    mut count: usize = 0
+    while cursor < total {
+        let line_start = cursor
+        while cursor < total && manifest[cursor] != '\n' { cursor += 1 as usize }
+        mut line_end = cursor
+        if line_end > line_start && manifest[line_end - 1 as usize] == '\r' { line_end -= 1 as usize }
+        if cursor < total { cursor += 1 as usize }
+        if line_end == line_start { continue }
+        let line = manifest[line_start..line_end]
+        if line[0] == '#' { continue }
+
+        mut pos: usize = 0
+        mut start: usize = 0
+        mut end: usize = 0
+        let have_verb = { next_token(line, &mut pos, &mut start, &mut end) }
+        if !have_verb { continue }
+        let verb = line[start..end]
+        let have_id = { next_token(line, &mut pos, &mut start, &mut end) }
+        if !have_id { return false }
+        let case_id = line[start..end]
+
+        if string_eq(verb, "object") {
+            let have_path = { next_token(line, &mut pos, &mut start, &mut end) }
+            if !have_path { return false }
+            let path = line[start..end]
+            if !run_object_case(out, case_id, path) { return false }
+        } else if string_eq(verb, "archive") {
+            if !run_archive_case(out, case_id, line, &mut pos) { return false }
+        } else {
+            return false
+        }
+        count += 1 as usize
+    }
+    print("ferro parity: " + itoa(count as i64) + " object records match the seed reader")
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "object records match the seed Ferro reader" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut expected: []u8 = mem.raw_slice[u8](0, 0)
+        let expected_read = { fs.slurp_file("tests/parity/ferro/expected.txt", &mut expected) }
+        assert(match expected_read { Ok(_) => true, Err(_) => false })
+
+        mut out = string_builder.new()
+        { assert(run_manifest("libs/backend/src/wfr/be_ferro_parity.manifest", &mut out)) }
+        let written = { string_builder.bytes(&out) }
+        if !string_eq(written, expected) {
+            print("ferro parity: record mismatch")
+            print("--- expected ---")
+            print(expected)
+            print("--- actual ---")
+            print(written)
+            assert(false)
+        }
+    }
+    assert(mem.allocation_count() == baseline)
+}

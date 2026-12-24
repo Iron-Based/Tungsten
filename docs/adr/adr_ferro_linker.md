@@ -135,7 +135,7 @@ underscoring conventions.
 
 - `libs/backend/docs/adr/adr_object_format.md` — ELF64 / PE/COFF object format,
   relocation types, section layout, symbol naming.
-- `libs/backend/src/ferro.zig` — `linkObject`, `LinkOptions`, `Target`,
+- `libs/backend/src/ferro/ferro.zig` — `linkObject`, `LinkOptions`, `Target`,
   `LinkError`, and stubs.
 - `adr_ferro_tls.md` — static TLS sections, relocations, loader metadata, and
   startup initialization.

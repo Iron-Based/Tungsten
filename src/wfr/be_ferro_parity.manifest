@@ -1,0 +1,27 @@
+# Ferro reader corpus: direct ELF64/PE-COFF objects and synthesized archives.
+# Each case is dumped by the seed producer (src/ferro_reader_parity.zig) into
+# tests/parity/ferro/expected.txt and re-read by libs/backend/src/wfr/be_ferro_parity.wfr.
+
+object elf_hello tests/parity/snapshots/linux_x86_64/examples/hello/module.o
+object elf_globals tests/parity/snapshots/linux_x86_64/examples/globals/module.o
+object elf_strings tests/parity/snapshots/linux_x86_64/examples/strings/module.o
+object elf_closures tests/parity/snapshots/linux_x86_64/examples/closures/module.o
+object elf_regions tests/parity/snapshots/linux_x86_64/examples/regions/module.o
+object elf_aggregate_args tests/parity/snapshots/linux_x86_64/examples/aggregate_args/module.o
+object elf_wfr_abi_host tests/parity/snapshots/linux_x86_64/examples/wfr_abi_host/module.o
+object elf_syntax_025 tests/parity/snapshots/linux_x86_64/docs/syntax/025/module.o
+object coff_hello tests/parity/snapshots/windows_x86_64/examples/hello/module.obj
+object coff_globals tests/parity/snapshots/windows_x86_64/examples/globals/module.obj
+object coff_strings tests/parity/snapshots/windows_x86_64/examples/strings/module.obj
+object coff_closures tests/parity/snapshots/windows_x86_64/examples/closures/module.obj
+object coff_regions tests/parity/snapshots/windows_x86_64/examples/regions/module.obj
+object coff_aggregate_args tests/parity/snapshots/windows_x86_64/examples/aggregate_args/module.obj
+object coff_wfr_abi_host tests/parity/snapshots/windows_x86_64/examples/wfr_abi_host/module.obj
+object coff_syntax_025 tests/parity/snapshots/windows_x86_64/docs/syntax/025/module.obj
+archive elf_pair tests/parity/snapshots/linux_x86_64/examples/hello/module.o tests/parity/snapshots/linux_x86_64/examples/strings/module.o
+archive elf_with_garbage tests/parity/snapshots/linux_x86_64/examples/globals/module.o tests/parity/wfir/accepted_minimal.wfir tests/parity/snapshots/linux_x86_64/examples/closures/module.o
+archive coff_pair tests/parity/snapshots/windows_x86_64/examples/hello/module.obj tests/parity/snapshots/windows_x86_64/examples/strings/module.obj
+archive mixed_formats tests/parity/snapshots/linux_x86_64/examples/hello/module.o tests/parity/snapshots/windows_x86_64/examples/hello/module.obj
+object missing zig-out/no-such-ferro-parity.o
+object empty_wfir tests/parity/wfir/empty.wfir
+object text_wfir tests/parity/wfir/accepted_minimal.wfir

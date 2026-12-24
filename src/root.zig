@@ -12,13 +12,13 @@ pub const check_codegen = @import("x86/check_codegen.zig");
 pub const disasm = @import("x86/disasm.zig");
 pub const verify_ir = @import("ir/verify_ir.zig");
 pub const reader = @import("ir/reader.zig");
-pub const ferro = @import("ferro.zig");
-pub const ferro_types = @import("ferro_types.zig");
-pub const ferro_reader = @import("ferro_reader.zig");
-pub const ferro_resolver = @import("ferro_resolver.zig");
-pub const ferro_reloc = @import("ferro_reloc.zig");
-pub const ferro_elf = @import("ferro_elf.zig");
-pub const ferro_pe = @import("ferro_pe.zig");
+pub const ferro = @import("ferro/ferro.zig");
+pub const ferro_types = @import("ferro/ferro_types.zig");
+pub const ferro_reader = @import("ferro/ferro_reader.zig");
+pub const ferro_resolver = @import("ferro/ferro_resolver.zig");
+pub const ferro_reloc = @import("ferro/ferro_reloc.zig");
+pub const ferro_elf = @import("ferro/ferro_elf.zig");
+pub const ferro_pe = @import("ferro/ferro_pe.zig");
 pub const coverage = @import("coverage.zig");
 
 test {
@@ -34,12 +34,12 @@ test {
     _ = @import("closure_tests.zig");
     _ = @import("x86/check_codegen.zig");
     _ = @import("x86/disasm.zig");
-    _ = @import("ferro.zig");
-    _ = @import("ferro_types.zig");
-    _ = @import("ferro_reader.zig");
-    _ = @import("ferro_resolver.zig");
-    _ = @import("ferro_reloc.zig");
-    _ = @import("ferro_elf.zig");
-    _ = @import("ferro_pe.zig");
+    _ = @import("ferro/ferro.zig");
+    _ = @import("ferro/ferro_types.zig");
+    _ = @import("ferro/ferro_reader.zig");
+    _ = @import("ferro/ferro_resolver.zig");
+    _ = @import("ferro/ferro_reloc.zig");
+    _ = @import("ferro/ferro_elf.zig");
+    _ = @import("ferro/ferro_pe.zig");
     _ = @import("coverage.zig");
 }

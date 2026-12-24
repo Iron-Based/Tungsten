@@ -19,8 +19,8 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const ferro_types = @import("../ferro_types.zig");
-const ferro = @import("../ferro.zig");
+const ferro_types = @import("../ferro/ferro_types.zig");
+const ferro = @import("../ferro/ferro.zig");
 const ir = @import("../ir/ir.zig");
 const codegen = @import("codegen.zig");
 const obj_elf = @import("../obj/obj_elf.zig");

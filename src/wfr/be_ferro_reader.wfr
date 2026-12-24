@@ -1,0 +1,1078 @@
+// Ferro object reader: ELF64, PE/COFF, and platform archive containers into
+// the shared Object model. The format is auto-detected from magic bytes.
+//
+// Archive members are unwrapped and merged into one canonical object whose
+// section indices are 1 = text, 2 = data, 3 = TLS. All storage is
+// region-owned, so there is no per-object deinit: the ambient region releases
+// file buffers, pools, and merged sections together.
+
+import be_ferro_types
+import lib::fs
+import lib::list
+import lib::mem
+import lib::parse
+import lib::string_builder
+
+// ---------------------------------------------------------------------------
+// Little-endian loads and byte helpers
+// ---------------------------------------------------------------------------
+
+fn read_u16(bytes: []u8, off: usize) -> u16 {
+    return (bytes[off] as u16) | ((bytes[off + 1] as u16) * 256)
+}
+
+fn read_u32(bytes: []u8, off: usize) -> u32 {
+    let b0 = bytes[off] as u32
+    let b1 = bytes[off + 1] as u32
+    let b2 = bytes[off + 2] as u32
+    let b3 = bytes[off + 3] as u32
+    return b0 | (b1 * 256) | (b2 * 65536) | (b3 * 16777216)
+}
+
+fn read_u64(bytes: []u8, off: usize) -> u64 {
+    mut value: u64 = 0
+    mut scale: u64 = 1
+    mut i: usize = 0
+    while i < 8 {
+        value += (bytes[off + i] as u64) * scale
+        scale = scale * 256
+        i += 1 as usize
+    }
+    return value
+}
+
+fn read_i64(bytes: []u8, off: usize) -> i64 {
+    return read_u64(bytes, off) as i64
+}
+
+fn addr_of(bytes: []u8) -> usize {
+    if bytes.len == 0 { return 0 }
+    return unsafe { (&bytes[0]) as usize }
+}
+
+// NUL-terminated string at `off` in `strtab`.
+fn cstr(strtab: []u8, off: usize) -> []u8 {
+    let total = strtab.len as usize
+    if off >= total { return "" }
+    mut end = off
+    while end < total && strtab[end] != 0 { end += 1 as usize }
+    return strtab[off..end]
+}
+
+fn is_elf(bytes: []u8) -> bool {
+    if bytes.len < 4 { return false }
+    return bytes[0] == 127 && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F'
+}
+
+fn is_archive(bytes: []u8) -> bool {
+    if bytes.len < 8 { return false }
+    return string_eq(bytes[0..8], "!<arch>\n")
+}
+
+fn is_machine_x86_64(bytes: []u8) -> bool {
+    if bytes.len < 2 { return false }
+    return read_u16(bytes, 0) == 0x8664
+}
+
+// ---------------------------------------------------------------------------
+// Object pool appends
+// ---------------------------------------------------------------------------
+
+fn intern_name(obj: &mut be_ferro_types.Object, name: []u8) -> u32 {
+    mut buf = { be_ferro_types.names_of(&obj.*) }
+    let start = buf.len
+    let result = { string_builder.append(&mut buf, name) }
+    match result {
+        Ok(_) => {},
+        Err(_) => { unreachable },
+    }
+    { be_ferro_types.set_names(obj, buf) }
+    return start as u32
+}
+
+fn append_section(obj: &mut be_ferro_types.Object, sec: be_ferro_types.Section) {
+    mut items = { be_ferro_types.sections_of(&obj.*) }
+    let src = unsafe { (&sec) as usize }
+    { let _ = list.append_raw(&mut items, src) }
+    { be_ferro_types.set_sections(obj, items) }
+}
+
+fn append_symbol(obj: &mut be_ferro_types.Object, sym: be_ferro_types.Symbol) {
+    mut items = { be_ferro_types.symbols_of(&obj.*) }
+    let src = unsafe { (&sym) as usize }
+    { let _ = list.append_raw(&mut items, src) }
+    { be_ferro_types.set_symbols(obj, items) }
+}
+
+fn append_relocation(obj: &mut be_ferro_types.Object, rel: be_ferro_types.Relocation) {
+    mut items = { be_ferro_types.relocations_of(&obj.*) }
+    let src = unsafe { (&rel) as usize }
+    { let _ = list.append_raw(&mut items, src) }
+    { be_ferro_types.set_relocations(obj, items) }
+}
+
+// Append a section described by a name from the object name pool.
+fn push_section(
+    obj: &mut be_ferro_types.Object,
+    name: String,
+    offset: u64,
+    size: u64,
+    flags: u64,
+    section_type: u32,
+    alignment: u64,
+    content_data: usize,
+    content_len: usize,
+) {
+    let name_start = { intern_name(obj, name) }
+    let sec = be_ferro_types.Section{
+        .name_start = name_start,
+        .name_len = name.len as u32,
+        .offset = offset,
+        .size = size,
+        .flags = flags,
+        .section_type = section_type,
+        .alignment = alignment,
+        .content_data = content_data,
+        .content_len = content_len,
+    };
+    { append_section(obj, sec) }
+}
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+fn read_object(path: String, out: &mut be_ferro_types.Object) -> u8 {
+    mut file_bytes: []u8 = mem.raw_slice[u8](0, 0)
+    let read = { fs.slurp_file(path, &mut file_bytes) }
+    match read {
+        Ok(_) => {},
+        Err(NotFound) => { return be_ferro_types.object_missing_error() },
+        Err(_) => { return be_ferro_types.object_read_failed_error() },
+    }
+    if file_bytes.len < 16 { return be_ferro_types.object_read_failed_error() }
+    if is_elf(file_bytes) { return read_elf_object(out, file_bytes) }
+    if is_archive(file_bytes) { return read_archive_bytes(out, file_bytes) }
+    if is_machine_x86_64(file_bytes) { return read_coff_object(out, file_bytes) }
+    return be_ferro_types.object_read_failed_error()
+}
+
+fn read_archive_object(path: String, out: &mut be_ferro_types.Object) -> u8 {
+    mut file_bytes: []u8 = mem.raw_slice[u8](0, 0)
+    let read = { fs.slurp_file(path, &mut file_bytes) }
+    match read {
+        Ok(_) => {},
+        Err(NotFound) => { return be_ferro_types.object_missing_error() },
+        Err(_) => { return be_ferro_types.object_read_failed_error() },
+    }
+    return read_archive_bytes(out, file_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 object reader
+// ---------------------------------------------------------------------------
+
+let sht_symtab: u32 = 2
+let sht_rela: u32 = 4
+let sht_nobits: u32 = 8
+
+let rel_x86_64_64: u32 = 1
+let rel_x86_64_pc32: u32 = 2
+let rel_x86_64_plt32: u32 = 4
+let rel_x86_64_32: u32 = 10
+let rel_x86_64_32s: u32 = 11
+let rel_x86_64_tpoff32: u32 = 23
+
+struct ElfSectionHeader {
+    name_off: u32,
+    section_type: u32,
+    flags: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    addralign: u64,
+    entsize: u64,
+}
+
+fn read_elf_object(out: &mut be_ferro_types.Object, file_bytes: []u8) -> u8 {
+    let file_len = file_bytes.len as u64
+    if file_len < 64 { return be_ferro_types.object_read_failed_error() }
+    if file_bytes[4] != 2 { return be_ferro_types.object_read_failed_error() }
+    if file_bytes[5] != 1 { return be_ferro_types.object_read_failed_error() }
+
+    let e_shoff = read_u64(file_bytes, 40)
+    let e_shentsize = read_u16(file_bytes, 58) as u64
+    let e_shnum = read_u16(file_bytes, 60) as u64
+    let e_shstrndx = read_u16(file_bytes, 62) as u64
+    if e_shentsize != 64 { return be_ferro_types.object_read_failed_error() }
+    if e_shoff > file_len { return be_ferro_types.object_read_failed_error() }
+    if e_shnum * 64 > file_len - e_shoff { return be_ferro_types.object_read_failed_error() }
+
+    out.format = be_ferro_types.elf64_format()
+    out.file_data = addr_of(file_bytes)
+    out.file_len = file_bytes.len as usize
+
+    mut headers = list.new[ElfSectionHeader]()
+    mut i: u64 = 0
+    while i < e_shnum {
+        let off = (e_shoff + i * 64) as usize
+        let header = ElfSectionHeader{
+            .name_off = read_u32(file_bytes, off + 0),
+            .section_type = read_u32(file_bytes, off + 4),
+            .flags = read_u64(file_bytes, off + 8),
+            .offset = read_u64(file_bytes, off + 24),
+            .size = read_u64(file_bytes, off + 32),
+            .link = read_u32(file_bytes, off + 40),
+            .info = read_u32(file_bytes, off + 44),
+            .addralign = read_u64(file_bytes, off + 48),
+            .entsize = read_u64(file_bytes, off + 56),
+        }
+        let src = unsafe { (&header) as usize }
+        { let _ = list.append_raw(&mut headers, src) }
+        i += 1 as u64
+    }
+
+    if e_shstrndx >= e_shnum { return be_ferro_types.object_read_failed_error() }
+    let shstr = list.read_at[ElfSectionHeader](headers.data, e_shstrndx as usize)
+    if shstr.offset > file_len || shstr.size > file_len - shstr.offset {
+        return be_ferro_types.object_read_failed_error()
+    }
+    let shstr_start = shstr.offset as usize
+    let shstr_end = (shstr.offset + shstr.size) as usize
+    let shstrtab = file_bytes[shstr_start..shstr_end]
+
+    mut si: u64 = 0
+    while si < e_shnum {
+        let hdr = list.read_at[ElfSectionHeader](headers.data, si as usize)
+        mut content_data: usize = 0
+        mut content_len: usize = 0
+        if hdr.section_type != sht_nobits {
+            if hdr.offset > file_len || hdr.size > file_len - hdr.offset {
+                return be_ferro_types.object_read_failed_error()
+            }
+            content_data = addr_of(file_bytes) + hdr.offset as usize
+            content_len = hdr.size as usize
+        }
+        let name = cstr(shstrtab, hdr.name_off as usize)
+        let name_start = { intern_name(out, name) }
+        mut alignment: u64 = 1
+        if hdr.addralign > 1 { alignment = hdr.addralign }
+        let sec = be_ferro_types.Section{
+            .name_start = name_start,
+            .name_len = name.len as u32,
+            .offset = hdr.offset,
+            .size = hdr.size,
+            .flags = hdr.flags,
+            .section_type = hdr.section_type,
+            .alignment = alignment,
+            .content_data = content_data,
+            .content_len = content_len,
+        }
+        { append_section(out, sec) }
+        si += 1 as u64
+    }
+
+    // Symbol table: the last SHT_SYMTAB section wins, as in the seed.
+    mut symtab_index: i64 = -1
+    si = 0
+    while si < e_shnum {
+        let hdr = list.read_at[ElfSectionHeader](headers.data, si as usize)
+        if hdr.section_type == sht_symtab { symtab_index = si as i64 }
+        si += 1 as u64
+    }
+    if symtab_index >= 0 {
+        let symtab = list.read_at[ElfSectionHeader](headers.data, symtab_index as usize)
+        if (symtab.link as u64) >= e_shnum { return be_ferro_types.object_read_failed_error() }
+        let strtab_hdr = list.read_at[ElfSectionHeader](headers.data, symtab.link as usize)
+        if strtab_hdr.offset > file_len || strtab_hdr.size > file_len - strtab_hdr.offset {
+            return be_ferro_types.object_read_failed_error()
+        }
+        let strtab_start = strtab_hdr.offset as usize
+        let strtab_end = (strtab_hdr.offset + strtab_hdr.size) as usize
+        let strtab = file_bytes[strtab_start..strtab_end]
+        if symtab.offset > file_len || symtab.size > file_len - symtab.offset {
+            return be_ferro_types.object_read_failed_error()
+        }
+        let sym_start = symtab.offset as usize
+        let sym_end = (symtab.offset + symtab.size) as usize
+        let sym_data = file_bytes[sym_start..sym_end]
+        let sym_count = symtab.size / 24
+        mut s: u64 = 0
+        while s < sym_count {
+            let soff = (s * 24) as usize
+            let st_name = read_u32(sym_data, soff)
+            let st_info = sym_data[soff + 4]
+            let st_shndx = read_u16(sym_data, soff + 6)
+            let st_value = read_u64(sym_data, soff + 8)
+            let st_size = read_u64(sym_data, soff + 16)
+            let bind_tag = st_info / 16
+            mut binding = be_ferro_types.local_binding()
+            if bind_tag == 1 { binding = be_ferro_types.global_binding() }
+            if bind_tag == 2 { binding = be_ferro_types.weak_binding() }
+            mut has_section: u8 = 0
+            mut section_start: u32 = 0
+            mut section_len: u32 = 0
+            if st_shndx != 0 && (st_shndx as u64) < e_shnum {
+                let sec_hdr = list.read_at[ElfSectionHeader](headers.data, st_shndx as usize)
+                let sec_name = cstr(shstrtab, sec_hdr.name_off as usize)
+                section_start = { intern_name(out, sec_name) }
+                section_len = sec_name.len as u32
+                has_section = 1
+            }
+            let sym_name = cstr(strtab, st_name as usize)
+            let name_start = { intern_name(out, sym_name) }
+            let sym = be_ferro_types.Symbol{
+                .name_start = name_start,
+                .name_len = sym_name.len as u32,
+                .has_section = has_section,
+                .section_start = section_start,
+                .section_len = section_len,
+                .value = st_value,
+                .size = st_size,
+                .binding = binding,
+            }
+            { append_symbol(out, sym) }
+            s += 1 as u64
+        }
+    }
+
+    // Relocations: every SHT_RELA section, retargeted at its `sh_info` section.
+    si = 0
+    while si < e_shnum {
+        let hdr = list.read_at[ElfSectionHeader](headers.data, si as usize)
+        if hdr.section_type == sht_rela {
+            if (hdr.link as u64) >= e_shnum || (hdr.info as u64) >= e_shnum {
+                return be_ferro_types.object_read_failed_error()
+            }
+            if hdr.offset > file_len || hdr.size > file_len - hdr.offset {
+                return be_ferro_types.object_read_failed_error()
+            }
+            let rela_start = hdr.offset as usize
+            let rela_end = (hdr.offset + hdr.size) as usize
+            let rela_data = file_bytes[rela_start..rela_end]
+            let rela_count = hdr.size / 24
+            mut r: u64 = 0
+            while r < rela_count {
+                let roff = (r * 24) as usize
+                let r_offset = read_u64(rela_data, roff + 0)
+                let r_info = read_u64(rela_data, roff + 8)
+                let r_addend = read_i64(rela_data, roff + 16)
+                let sym_index = (r_info / 4294967296) as usize
+                mut symbol_start: u32 = 0
+                mut symbol_len: u32 = 0
+                if sym_index < out.symbols_len {
+                    let sym = list.read_at[be_ferro_types.Symbol](out.symbols_data, sym_index)
+                    symbol_start = sym.name_start
+                    symbol_len = sym.name_len
+                }
+                let reloc_type = (r_info & 4294967295) as u32
+                mut kind = be_ferro_types.addr64_reloc()
+                if reloc_type == rel_x86_64_pc32 || reloc_type == rel_x86_64_plt32 {
+                    kind = be_ferro_types.pc32_reloc()
+                } else if reloc_type == rel_x86_64_64 {
+                    kind = be_ferro_types.addr64_reloc()
+                } else if reloc_type == rel_x86_64_32 || reloc_type == rel_x86_64_32s {
+                    kind = be_ferro_types.abs32_reloc()
+                } else if reloc_type == rel_x86_64_tpoff32 {
+                    kind = be_ferro_types.tpoff32_reloc()
+                }
+                let rel = be_ferro_types.Relocation{
+                    .section_idx = hdr.info as u16,
+                    .offset = r_offset,
+                    .symbol_start = symbol_start,
+                    .symbol_len = symbol_len,
+                    .kind = kind,
+                    .addend = r_addend,
+                }
+                { append_relocation(out, rel) }
+                r += 1 as u64
+            }
+        }
+        si += 1 as u64
+    }
+    return be_ferro_types.ok_error()
+}
+
+// ---------------------------------------------------------------------------
+// PE/COFF object reader
+// ---------------------------------------------------------------------------
+
+let coff_symbol_size: u64 = 18
+let coff_reloc_size: u64 = 10
+
+let coff_reloc_addr64: u16 = 1
+let coff_reloc_rel32: u16 = 4
+let coff_reloc_secrel: u16 = 11
+
+// NUL-terminated short name inside an 8-byte field.
+fn coff_short_name(field: []u8) -> []u8 {
+    mut end: usize = 0
+    while end < 8 && field[end] != 0 { end += 1 as usize }
+    return field[0..end]
+}
+
+// A COFF symbol name: high-bit long offset, Zig's plain offset in bytes 4..7,
+// or an inline short name.
+fn coff_symbol_name(field: []u8, strtab: []u8) -> []u8 {
+    let dword = read_u32(field, 0)
+    if (dword & 2147483648) != 0 {
+        return strtab_name(strtab, (dword & 2147483647) as u64)
+    }
+    if dword == 0 {
+        let zig_offset = read_u32(field, 4)
+        if zig_offset != 0 { return strtab_name(strtab, zig_offset as u64) }
+    }
+    return coff_short_name(field)
+}
+
+fn strtab_name(strtab: []u8, offset: u64) -> []u8 {
+    if offset >= strtab.len as u64 { return "" }
+    return cstr(strtab, offset as usize)
+}
+
+fn coff_symbol_name_at(sym_data: []u8, strtab: []u8, index: u32) -> []u8 {
+    let soff = (index as usize) * 18
+    if soff + 8 > sym_data.len as usize { return "" }
+    let name_start = soff
+    let name_end = soff + 8
+    return coff_symbol_name(sym_data[name_start..name_end], strtab)
+}
+
+fn read_coff_object(out: &mut be_ferro_types.Object, bytes: []u8) -> u8 {
+    if bytes.len < 20 { return be_ferro_types.object_read_failed_error() }
+
+    let num_sections = read_u16(bytes, 2) as u64
+    let ptr_to_symtab = read_u32(bytes, 8)
+    let num_symbols = read_u32(bytes, 12)
+    if num_sections == 0 { return be_ferro_types.object_read_failed_error() }
+    let file_len = bytes.len as u64
+    if file_len < 20 { return be_ferro_types.object_read_failed_error() }
+    if num_sections * 40 > file_len - 20 { return be_ferro_types.object_read_failed_error() }
+
+    out.format = be_ferro_types.pe_coff_format()
+    out.file_data = addr_of(bytes)
+    out.file_len = bytes.len as usize
+
+    mut si: u64 = 0
+    while si < num_sections {
+        let off = 20 + (si * 40) as usize
+        let raw_size = read_u32(bytes, off + 16)
+        let raw_ptr = read_u32(bytes, off + 20)
+        let characteristics = read_u32(bytes, off + 36)
+        mut content_data: usize = 0
+        mut content_len: usize = 0
+        if raw_size != 0 {
+            if (raw_ptr as u64) + (raw_size as u64) > file_len {
+                return be_ferro_types.object_read_failed_error()
+            }
+            content_data = addr_of(bytes) + raw_ptr as usize
+            content_len = raw_size as usize
+        }
+        let name_end = off + 8
+        let name = coff_short_name(bytes[off..name_end])
+        let name_start = { intern_name(out, name) }
+        let sec = be_ferro_types.Section{
+            .name_start = name_start,
+            .name_len = name.len as u32,
+            .offset = raw_ptr as u64,
+            .size = raw_size as u64,
+            .flags = characteristics as u64,
+            .section_type = characteristics,
+            .alignment = 1,
+            .content_data = content_data,
+            .content_len = content_len,
+        }
+        { append_section(out, sec) }
+        si += 1 as u64
+    }
+
+    let empty = bytes[0..0]
+    mut strtab: []u8 = empty
+    mut sym_data: []u8 = empty
+    if ptr_to_symtab != 0 && num_symbols != 0 {
+        let symtab_start = ptr_to_symtab as u64
+        let symtab_size = (num_symbols as u64) * coff_symbol_size
+        if symtab_start > file_len || symtab_size > file_len - symtab_start {
+            return be_ferro_types.object_read_failed_error()
+        }
+        let strtab_start = symtab_start + symtab_size
+        if strtab_start + 4 <= file_len {
+            let strtab_str_start = strtab_start as usize
+            let strtab_str_end = bytes.len as usize
+            strtab = bytes[strtab_str_start..strtab_str_end]
+        }
+        let sym_start = symtab_start as usize
+        let sym_end = (symtab_start + symtab_size) as usize
+        sym_data = bytes[sym_start..sym_end]
+        mut sym_index: u32 = 0
+        while sym_index < num_symbols {
+            let soff = (sym_index as u64) * coff_symbol_size
+            let off = soff as usize
+            let name_end = off + 8
+            let name_field = sym_data[off..name_end]
+            let value = read_u32(sym_data, off + 8)
+            let section_number = read_u16(sym_data, off + 12)
+            let storage_class = sym_data[off + 16]
+            let aux_count = sym_data[off + 17]
+            mut symbol_size: u64 = 0
+            if aux_count > 0 && section_number != 0 && sym_index + 1 < num_symbols {
+                symbol_size = read_u32(sym_data, off + 18) as u64
+            }
+            let sym_name = coff_symbol_name(name_field, strtab)
+            let name_start = { intern_name(out, sym_name) }
+            mut has_section: u8 = 0
+            mut section_start: u32 = 0
+            mut section_len: u32 = 0
+            if section_number != 0 {
+                let section_index = (section_number as usize) - 1
+                if section_index < out.sections_len {
+                    let target = list.read_at[be_ferro_types.Section](out.sections_data, section_index)
+                    section_start = target.name_start
+                    section_len = target.name_len
+                    has_section = 1
+                }
+            }
+            let binding = if storage_class == 2 { be_ferro_types.global_binding() } else { be_ferro_types.local_binding() }
+            let sym = be_ferro_types.Symbol{
+                .name_start = name_start,
+                .name_len = sym_name.len as u32,
+                .has_section = has_section,
+                .section_start = section_start,
+                .section_len = section_len,
+                .value = value as u64,
+                .size = symbol_size,
+                .binding = binding,
+            }
+            { append_symbol(out, sym) }
+            sym_index += aux_count as u32
+            sym_index += 1
+        }
+    }
+
+    si = 0
+    while si < num_sections {
+        let off = 20 + (si * 40) as usize
+        let reloc_ptr = read_u32(bytes, off + 24)
+        let num_relocs = read_u16(bytes, off + 32) as u64
+        if num_relocs != 0 {
+            let reloc_start = reloc_ptr as u64
+            let reloc_size = num_relocs * coff_reloc_size
+            if reloc_start > file_len || reloc_size > file_len - reloc_start {
+                return be_ferro_types.object_read_failed_error()
+            }
+            let reloc_start_index = reloc_start as usize
+            let reloc_end_index = (reloc_start + reloc_size) as usize
+            let reloc_data = bytes[reloc_start_index..reloc_end_index]
+            mut ri: u64 = 0
+            while ri < num_relocs {
+                let roff = (ri * coff_reloc_size) as usize
+                let r_offset = read_u32(reloc_data, roff + 0)
+                let sym_index = read_u32(reloc_data, roff + 4)
+                let r_type = read_u16(reloc_data, roff + 8)
+                mut symbol_start: u32 = 0
+                mut symbol_len: u32 = 0
+                if sym_index < num_symbols {
+                    let sym_name = coff_symbol_name_at(sym_data, strtab, sym_index)
+                    symbol_start = { intern_name(out, sym_name) }
+                    symbol_len = sym_name.len as u32
+                }
+                let rel32_kind = coff_reloc_rel32
+                let addr64_kind = coff_reloc_addr64
+                let secrel_kind = coff_reloc_secrel
+                if r_type == addr64_kind {
+                    let rel = be_ferro_types.Relocation{
+                        .section_idx = (si + 1) as u16,
+                        .offset = r_offset as u64,
+                        .symbol_start = symbol_start,
+                        .symbol_len = symbol_len,
+                        .kind = be_ferro_types.addr64_reloc(),
+                        .addend = 0,
+                    }
+                    { append_relocation(out, rel) }
+                } else if r_type == rel32_kind {
+                    let rel = be_ferro_types.Relocation{
+                        .section_idx = (si + 1) as u16,
+                        .offset = r_offset as u64,
+                        .symbol_start = symbol_start,
+                        .symbol_len = symbol_len,
+                        .kind = be_ferro_types.pc32_reloc(),
+                        .addend = -4,
+                    }
+                    { append_relocation(out, rel) }
+                } else if r_type == secrel_kind {
+                    let rel = be_ferro_types.Relocation{
+                        .section_idx = (si + 1) as u16,
+                        .offset = r_offset as u64,
+                        .symbol_start = symbol_start,
+                        .symbol_len = symbol_len,
+                        .kind = be_ferro_types.secrel32_reloc(),
+                        .addend = 0,
+                    }
+                    { append_relocation(out, rel) }
+                } else {
+                    return be_ferro_types.object_read_failed_error()
+                }
+                ri += 1 as u64
+            }
+        }
+        si += 1 as u64
+    }
+    return be_ferro_types.ok_error()
+}
+
+// ---------------------------------------------------------------------------
+// Archive container: parse object members, then merge them canonically
+// ---------------------------------------------------------------------------
+
+let class_text: u8 = 0
+let class_data: u8 = 1
+let class_tls: u8 = 2
+let class_tbss: u8 = 3
+let class_other: u8 = 255
+
+fn is_data_like(name: String) -> bool {
+    if string_eq(name, ".data") { return true }
+    if string_eq(name, ".rdata") { return true }
+    if string_eq(name, ".rodata") { return true }
+    if string_eq(name, ".data.rel.ro") { return true }
+    return false
+}
+
+fn is_tls_data(name: String) -> bool {
+    return string_eq(name, ".tls$") || string_eq(name, ".tdata")
+}
+
+fn is_tls_bss(name: String) -> bool {
+    return string_eq(name, ".tbss")
+}
+
+fn section_class(name: String) -> u8 {
+    if string_eq(name, ".text") { return class_text }
+    if is_data_like(name) { return class_data }
+    if is_tls_data(name) { return class_tls }
+    if is_tls_bss(name) { return class_tbss }
+    return class_other
+}
+
+fn tls_section_alignment(sec: &be_ferro_types.Section) -> u64 {
+    if sec.alignment > 8 { return sec.alignment }
+    return 8
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    if alignment == 0 { return value }
+    return (value + alignment - 1) / alignment * alignment
+}
+
+// Offset of `name` among a member's sections of `class` (the seed's per-member
+// offset map; a later duplicate name wins, as the map overwrite did).
+fn member_section_offset(m: &be_ferro_types.Object, name: String, class: u8) -> u64 {
+    let total = { be_ferro_types.sections_of(&m.*) }
+    mut running: u64 = 0
+    mut found: u64 = 0
+    mut i: usize = 0
+    while i < total.len {
+        let sec = list.read_at[be_ferro_types.Section](total.data, i)
+        let sec_name = be_ferro_types.name_bytes(m, sec.name_start, sec.name_len)
+        if section_class(sec_name) == class {
+            if class == class_tls || class == class_tbss {
+                running = align_up(running, tls_section_alignment(&sec))
+            }
+            if string_eq(sec_name, name) { found = running }
+            running += sec.size
+        }
+        i += 1 as usize
+    }
+    return found
+}
+
+// Total size of a member's sections of `class`, after TLS-style alignment.
+fn member_class_total(m: &be_ferro_types.Object, class: u8) -> u64 {
+    let total = { be_ferro_types.sections_of(&m.*) }
+    mut running: u64 = 0
+    mut i: usize = 0
+    while i < total.len {
+        let sec = list.read_at[be_ferro_types.Section](total.data, i)
+        let sec_name = be_ferro_types.name_bytes(m, sec.name_start, sec.name_len)
+        if section_class(sec_name) == class {
+            if class == class_tls || class == class_tbss {
+                running = align_up(running, tls_section_alignment(&sec))
+            }
+            running += sec.size
+        }
+        i += 1 as usize
+    }
+    return running
+}
+
+fn zero_bytes(addr: usize, len: usize) {
+    mut i: usize = 0
+    while i < len {
+        unsafe { ((addr + i) as &mut u8).* = 0 }
+        i += 1 as usize
+    }
+}
+
+fn member_section_name(m: &be_ferro_types.Object, index: usize) -> []u8 {
+    let total = { be_ferro_types.sections_of(&m.*) }
+    if index >= total.len { return "" }
+    let sec = list.read_at[be_ferro_types.Section](total.data, index)
+    return be_ferro_types.name_bytes(m, sec.name_start, sec.name_len)
+}
+
+fn trim_spaces(s: []u8) -> []u8 {
+    let total = s.len as usize
+    mut start: usize = 0
+    while start < total && s[start] == ' ' { start += 1 as usize }
+    mut end = total
+    while end > start && s[end - 1] == ' ' { end -= 1 as usize }
+    return s[start..end]
+}
+
+fn append_member(members: &mut list.List[be_ferro_types.Object], member: be_ferro_types.Object) {
+    let src = unsafe { (&member) as usize }
+    { let _ = list.append_raw(members, src) }
+}
+
+fn read_archive_bytes(out: &mut be_ferro_types.Object, file_bytes: []u8) -> u8 {
+    let file_len = file_bytes.len as usize
+    if file_len < 16 { return be_ferro_types.object_read_failed_error() }
+    if !is_archive(file_bytes) { return be_ferro_types.object_read_failed_error() }
+
+    let ar_header: usize = 60
+    mut members = list.new[be_ferro_types.Object]()
+    mut off: usize = 8
+    while off + ar_header <= file_len {
+        let hdr_start = off
+        let hdr_end = off + ar_header
+        let hdr = file_bytes[hdr_start..hdr_end]
+        let size_str = trim_spaces(hdr[48..58])
+        let parsed = { parse.parse_u64(size_str) }
+        mut size: u64 = 0
+        match parsed {
+            Ok(value) => { size = value },
+            Err(_) => { return be_ferro_types.object_read_failed_error() },
+        }
+        let member_start = off + ar_header
+        let member_len: usize = if (member_start as u64) + size > file_len as u64 {
+            file_len - member_start
+        } else {
+            size as usize
+        }
+        off = member_start + (((size + 1) / 2 * 2) as usize)
+
+        if member_len == 0 { continue }
+        let member_end = member_start + member_len
+        let member = file_bytes[member_start..member_end]
+        if is_machine_x86_64(member) {
+            mut member_obj = be_ferro_types.new_object(be_ferro_types.pe_coff_format(), addr_of(member), member_len)
+            let status = { read_coff_object(&mut member_obj, member) }
+            if status != be_ferro_types.ok_error() { return status }
+            { append_member(&mut members, member_obj) }
+        } else if is_elf(member) {
+            mut member_obj = be_ferro_types.new_object(be_ferro_types.elf64_format(), addr_of(member), member_len)
+            let status = { read_elf_object(&mut member_obj, member) }
+            if status != be_ferro_types.ok_error() { return status }
+            { append_member(&mut members, member_obj) }
+        }
+    }
+
+    if members.len == 0 { return be_ferro_types.object_read_failed_error() }
+
+    let first = list.read_at[be_ferro_types.Object](members.data, 0)
+    out.format = first.format
+    out.file_data = addr_of(file_bytes)
+    out.file_len = file_bytes.len as usize
+
+    // Concatenate member text, data-like, and TLS-template sections.
+    mut text_len: u64 = 0
+    mut data_len: u64 = 0
+    mut tls_len: u64 = 0
+    mut tls_alignment: u64 = 8
+    mut m: usize = 0
+    while m < members.len {
+        let member = list.read_at[be_ferro_types.Object](members.data, m)
+        let total = { be_ferro_types.sections_of(&member) }
+        mut s: usize = 0
+        while s < total.len {
+            let sec = list.read_at[be_ferro_types.Section](total.data, s)
+            let name = be_ferro_types.name_bytes(&member, sec.name_start, sec.name_len)
+            if string_eq(name, ".text") {
+                text_len += sec.size
+            } else if is_data_like(name) {
+                data_len += sec.size
+            } else if is_tls_data(name) {
+                let alignment = tls_section_alignment(&sec)
+                if alignment > tls_alignment { tls_alignment = alignment }
+                tls_len = align_up(tls_len, alignment)
+                tls_len += sec.size
+            }
+            s += 1 as usize
+        }
+        m += 1 as usize
+    }
+
+    let merged_text_addr = { mem.alloc(text_len as usize) }
+    let merged_data_addr = { mem.alloc(data_len as usize) }
+    let merged_tls_addr = { mem.alloc(tls_len as usize) }
+    zero_bytes(merged_tls_addr, tls_len as usize)
+
+    {
+        mut text_pos: u64 = 0
+        mut data_pos: u64 = 0
+        mut tls_pos: u64 = 0
+        m = 0
+        while m < members.len {
+            let member = list.read_at[be_ferro_types.Object](members.data, m)
+            let total = { be_ferro_types.sections_of(&member) }
+            mut s: usize = 0
+            while s < total.len {
+                let sec = list.read_at[be_ferro_types.Section](total.data, s)
+                let name = be_ferro_types.name_bytes(&member, sec.name_start, sec.name_len)
+                if string_eq(name, ".text") {
+                    if sec.size != 0 {
+                        if !mem.copy_bytes(merged_text_addr + text_pos as usize, sec.content_data, sec.size as usize) { unreachable }
+                    }
+                    text_pos += sec.size
+                } else if is_data_like(name) {
+                    if sec.size != 0 {
+                        if !mem.copy_bytes(merged_data_addr + data_pos as usize, sec.content_data, sec.size as usize) { unreachable }
+                    }
+                    data_pos += sec.size
+                } else if is_tls_data(name) {
+                    tls_pos = align_up(tls_pos, tls_section_alignment(&sec))
+                    if sec.size != 0 {
+                        if !mem.copy_bytes(merged_tls_addr + tls_pos as usize, sec.content_data, sec.size as usize) { unreachable }
+                    }
+                    tls_pos += sec.size
+                }
+                s += 1 as usize
+            }
+            m += 1 as usize
+        }
+    }
+
+    out.text_data = merged_text_addr
+    out.text_len = text_len as usize
+    out.data_data = merged_data_addr
+    out.data_len = data_len as usize
+    out.tls_data = merged_tls_addr
+    out.tls_len = tls_len as usize
+
+    { push_section(out, ".text", 0, text_len, 0, 0, 1, merged_text_addr, text_len as usize) }
+    if data_len > 0 {
+        { push_section(out, ".data", 0, data_len, 0, 0, 1, merged_data_addr, data_len as usize) }
+    }
+    if tls_len > 0 {
+        { push_section(out, ".tls", 0, tls_len, 0, 0, tls_alignment, merged_tls_addr, tls_len as usize) }
+    }
+
+    mut total_bss: u64 = 0
+    mut total_tbss: u64 = 0
+    mut tbss_alignment: u64 = 8
+    m = 0
+    while m < members.len {
+        let member = list.read_at[be_ferro_types.Object](members.data, m)
+        let total = { be_ferro_types.sections_of(&member) }
+        mut s: usize = 0
+        while s < total.len {
+            let sec = list.read_at[be_ferro_types.Section](total.data, s)
+            let name = be_ferro_types.name_bytes(&member, sec.name_start, sec.name_len)
+            if string_eq(name, ".bss") {
+                total_bss += sec.size
+            } else if is_tls_bss(name) {
+                let alignment = tls_section_alignment(&sec)
+                if alignment > tbss_alignment { tbss_alignment = alignment }
+                total_tbss = align_up(total_tbss, alignment)
+                total_tbss += sec.size
+            }
+            s += 1 as usize
+        }
+        m += 1 as usize
+    }
+    if total_bss > 0 {
+        { push_section(out, ".bss", 0, total_bss, 0, 0, 1, 0, 0) }
+    }
+    if total_tbss > 0 {
+        { push_section(out, ".tbss", 0, total_tbss, 0, 0, tbss_alignment, 0, 0) }
+    }
+
+    // Symbols: rebase text/data/TLS offsets; TLS symbols keep template offsets.
+    mut cum_text: u64 = 0
+    mut cum_data: u64 = 0
+    mut cum_tls: u64 = 0
+    mut cum_tbss: u64 = 0
+    m = 0
+    while m < members.len {
+        let member = list.read_at[be_ferro_types.Object](members.data, m)
+        let symbols = { be_ferro_types.symbols_of(&member) }
+        mut i: usize = 0
+        while i < symbols.len {
+            let sym = list.read_at[be_ferro_types.Symbol](symbols.data, i)
+            if sym.name_len != 0 {
+                let sym_name = be_ferro_types.name_bytes(&member, sym.name_start, sym.name_len)
+                let name_start = { intern_name(out, sym_name) }
+                mut has_section: u8 = 0
+                mut section_start: u32 = 0
+                mut section_len: u32 = 0
+                mut value: u64 = 0
+                mut keep = true
+                if sym.has_section == 0 {
+                    keep = true
+                } else {
+                    let sec_name = be_ferro_types.name_bytes(&member, sym.section_start, sym.section_len)
+                    if string_eq(sec_name, ".text") {
+                        section_start = { intern_name(out, ".text") }
+                        section_len = 5
+                        has_section = 1
+                        value = cum_text + sym.value
+                    } else if is_data_like(sec_name) {
+                        section_start = { intern_name(out, ".data") }
+                        section_len = 5
+                        has_section = 1
+                        value = cum_data + member_section_offset(&member, sec_name, class_data) + sym.value
+                    } else if is_tls_data(sec_name) {
+                        section_start = { intern_name(out, ".tls") }
+                        section_len = 4
+                        has_section = 1
+                        value = cum_tls + member_section_offset(&member, sec_name, class_tls) + sym.value
+                    } else if is_tls_bss(sec_name) {
+                        section_start = { intern_name(out, ".tls") }
+                        section_len = 4
+                        has_section = 1
+                        value = cum_tbss + member_section_offset(&member, sec_name, class_tbss) + sym.value
+                    } else {
+                        keep = false
+                    }
+                }
+                if keep {
+                    let merged = be_ferro_types.Symbol{
+                        .name_start = name_start,
+                        .name_len = sym_name.len as u32,
+                        .has_section = has_section,
+                        .section_start = section_start,
+                        .section_len = section_len,
+                        .value = value,
+                        .size = sym.size,
+                        .binding = sym.binding,
+                    }
+                    { append_symbol(out, merged) }
+                }
+            }
+            i += 1 as usize
+        }
+        let secs = { be_ferro_types.sections_of(&member) }
+        mut k: usize = 0
+        while k < secs.len {
+            let sec = list.read_at[be_ferro_types.Section](secs.data, k)
+            let name = be_ferro_types.name_bytes(&member, sec.name_start, sec.name_len)
+            if string_eq(name, ".text") {
+                cum_text += sec.size
+            } else if is_data_like(name) {
+                cum_data += sec.size
+            }
+            k += 1 as usize
+        }
+        cum_tls += member_class_total(&member, class_tls)
+        cum_tbss += member_class_total(&member, class_tbss)
+        m += 1 as usize
+    }
+
+    // Relocations: keep only those whose target storage survived the merge.
+    cum_text = 0
+    cum_data = 0
+    cum_tls = 0
+    m = 0
+    while m < members.len {
+        let member = list.read_at[be_ferro_types.Object](members.data, m)
+        let relocs = { be_ferro_types.relocations_of(&member) }
+        mut i: usize = 0
+        while i < relocs.len {
+            let rel = list.read_at[be_ferro_types.Relocation](relocs.data, i)
+            mut member_sec_idx: usize = rel.section_idx as usize
+            if member.format == be_ferro_types.pe_coff_format() {
+                if member_sec_idx == 0 {
+                    i += 1 as usize
+                    continue
+                }
+                member_sec_idx -= 1
+            }
+            let sec_name = member_section_name(&member, member_sec_idx)
+            mut new_section_idx: u16 = 0
+            mut off_base: u64 = 0
+            mut keep = true
+            if string_eq(sec_name, ".text") {
+                new_section_idx = 1
+                off_base = cum_text
+            } else if is_data_like(sec_name) {
+                new_section_idx = 2
+                off_base = cum_data + member_section_offset(&member, sec_name, class_data)
+            } else if is_tls_data(sec_name) {
+                new_section_idx = 3
+                off_base = cum_tls + member_section_offset(&member, sec_name, class_tls)
+            } else {
+                keep = false
+            }
+            if keep {
+                let sym_name = be_ferro_types.name_bytes(&member, rel.symbol_start, rel.symbol_len)
+                let sym_start = { intern_name(out, sym_name) }
+                let merged = be_ferro_types.Relocation{
+                    .section_idx = new_section_idx,
+                    .offset = rel.offset + off_base,
+                    .symbol_start = sym_start,
+                    .symbol_len = sym_name.len as u32,
+                    .kind = rel.kind,
+                    .addend = rel.addend,
+                }
+                { append_relocation(out, merged) }
+            }
+            i += 1 as usize
+        }
+        let secs = { be_ferro_types.sections_of(&member) }
+        mut k: usize = 0
+        while k < secs.len {
+            let sec = list.read_at[be_ferro_types.Section](secs.data, k)
+            let name = be_ferro_types.name_bytes(&member, sec.name_start, sec.name_len)
+            if string_eq(name, ".text") {
+                cum_text += sec.size
+            } else if is_data_like(name) {
+                cum_data += sec.size
+            }
+            k += 1 as usize
+        }
+        cum_tls += member_class_total(&member, class_tls)
+        m += 1 as usize
+    }
+
+    return be_ferro_types.ok_error()
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_object(path: String) -> bool {
+    mut obj = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+    let status = { read_object(path, &mut obj) }
+    return status == be_ferro_types.ok_error()
+}
+
+test "ELF and COFF corpus objects parse into the shared model" {
+    region work {
+        assert(test_object("tests/parity/snapshots/linux_x86_64/examples/hello/module.o"))
+        assert(test_object("tests/parity/snapshots/windows_x86_64/examples/hello/module.obj"))
+    }
+}
+
+test "a non-object input is a typed read failure" {
+    region work {
+        mut obj = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        let status = { read_object("tests/parity/wfir/accepted_minimal.wfir", &mut obj) }
+        assert(status == be_ferro_types.object_read_failed_error())
+
+        mut missing = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        let missing_status = { read_object("zig-out/no-such-object.o", &mut missing) }
+        assert(missing_status == be_ferro_types.object_missing_error())
+    }
+}

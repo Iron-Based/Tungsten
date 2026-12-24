@@ -10,7 +10,7 @@ const api = @import("api.zig");
 const ir = @import("ir/ir.zig");
 const reader = @import("ir/reader.zig");
 const verify_ir = @import("ir/verify_ir.zig");
-const ferro = @import("ferro.zig");
+const ferro = @import("ferro/ferro.zig");
 
 const Allocator = std.mem.Allocator;
 

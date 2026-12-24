@@ -1,0 +1,361 @@
+// Ferro's shared type surface: the relocatable-object model (sections,
+// symbols, relocations), the relocation and binding tags, and the link error
+// codes. The reader fills these records; the link stages consume them.
+//
+// An Object keeps its pools as flat data/len/capacity triples (the IrModule
+// pattern) so every record is scalar-only: by-value returns of these structs
+// never carry an aggregate field that could dangle.
+
+import lib::list
+import lib::mem
+
+// Targets.
+let target_linux: u8 = 0
+let target_windows: u8 = 1
+
+fn linux_target() -> u8 { return target_linux }
+fn windows_target() -> u8 { return target_windows }
+
+// Relocatable object formats, one per platform.
+let format_elf64: u8 = 0
+let format_pe_coff: u8 = 1
+
+fn elf64_format() -> u8 { return format_elf64 }
+fn pe_coff_format() -> u8 { return format_pe_coff }
+
+fn format_name(format: u8) -> String {
+    if format == format_pe_coff { return "pe_coff" }
+    return "elf64"
+}
+
+// Symbol bindings.
+let binding_local: u8 = 0
+let binding_global: u8 = 1
+let binding_weak: u8 = 2
+
+fn local_binding() -> u8 { return binding_local }
+fn global_binding() -> u8 { return binding_global }
+fn weak_binding() -> u8 { return binding_weak }
+
+fn binding_name(binding: u8) -> String {
+    if binding == binding_global { return "global" }
+    if binding == binding_weak { return "weak" }
+    return "local"
+}
+
+// Relocation kinds.
+let reloc_pc32: u8 = 0
+let reloc_addr64: u8 = 1
+let reloc_abs32: u8 = 2
+let reloc_secrel32: u8 = 3
+let reloc_tpoff32: u8 = 4
+
+fn pc32_reloc() -> u8 { return reloc_pc32 }
+fn addr64_reloc() -> u8 { return reloc_addr64 }
+fn abs32_reloc() -> u8 { return reloc_abs32 }
+fn secrel32_reloc() -> u8 { return reloc_secrel32 }
+fn tpoff32_reloc() -> u8 { return reloc_tpoff32 }
+
+fn reloc_name(kind: u8) -> String {
+    if kind == reloc_addr64 { return "addr64" }
+    if kind == reloc_abs32 { return "abs32" }
+    if kind == reloc_secrel32 { return "secrel32" }
+    if kind == reloc_tpoff32 { return "tpoff32" }
+    return "pc32"
+}
+
+// Link error codes (the LinkError set).
+let err_ok: u8 = 0
+let err_object_missing: u8 = 1
+let err_object_read_failed: u8 = 2
+let err_runtime_lib_missing: u8 = 3
+let err_undefined_symbol: u8 = 4
+let err_relocation_failed: u8 = 5
+let err_write_failed: u8 = 6
+
+fn ok_error() -> u8 { return err_ok }
+fn object_missing_error() -> u8 { return err_object_missing }
+fn object_read_failed_error() -> u8 { return err_object_read_failed }
+fn runtime_lib_missing_error() -> u8 { return err_runtime_lib_missing }
+fn undefined_symbol_error() -> u8 { return err_undefined_symbol }
+fn relocation_failed_error() -> u8 { return err_relocation_failed }
+fn write_failed_error() -> u8 { return err_write_failed }
+
+fn error_name(code: u8) -> String {
+    if code == err_object_missing { return "ObjectMissing" }
+    if code == err_object_read_failed { return "ObjectReadFailed" }
+    if code == err_runtime_lib_missing { return "RuntimeLibMissing" }
+    if code == err_undefined_symbol { return "UndefinedSymbol" }
+    if code == err_relocation_failed { return "RelocationFailed" }
+    if code == err_write_failed { return "WriteFailed" }
+    return "None"
+}
+
+// One section of a relocatable object. Content is a raw address into the
+// owning file buffer or a merged buffer; names live in the object name pool.
+struct Section {
+    name_start: u32,
+    name_len: u32,
+    offset: u64,
+    size: u64,
+    flags: u64,
+    section_type: u32,
+    alignment: u64,
+    content_data: usize,
+    content_len: usize,
+}
+
+// One symbol-table entry. has_section == 0 is the undefined/null symbol.
+struct Symbol {
+    name_start: u32,
+    name_len: u32,
+    has_section: u8,
+    section_start: u32,
+    section_len: u32,
+    value: u64,
+    size: u64,
+    binding: u8,
+}
+
+// One relocation site. section_idx is canonical in merged objects:
+// 1 = text, 2 = data, 3 = TLS.
+struct Relocation {
+    section_idx: u16,
+    offset: u64,
+    symbol_start: u32,
+    symbol_len: u32,
+    kind: u8,
+    addend: i64,
+}
+
+// A parsed relocatable object. Every pool is a flat triple over the ambient
+// region; names (section, symbol, relocation) share one byte buffer.
+struct Object {
+    format: u8,
+    file_data: usize,
+    file_len: usize,
+    sections_data: usize,
+    sections_len: usize,
+    sections_capacity: usize,
+    symbols_data: usize,
+    symbols_len: usize,
+    symbols_capacity: usize,
+    relocations_data: usize,
+    relocations_len: usize,
+    relocations_capacity: usize,
+    names_data: usize,
+    names_len: usize,
+    names_capacity: usize,
+    text_data: usize,
+    text_len: usize,
+    data_data: usize,
+    data_len: usize,
+    tls_data: usize,
+    tls_len: usize,
+}
+
+fn new_object(format: u8, file_data: usize, file_len: usize) -> Object {
+    return Object{
+        .format = format,
+        .file_data = file_data,
+        .file_len = file_len,
+        .sections_data = 0,
+        .sections_len = 0,
+        .sections_capacity = 0,
+        .symbols_data = 0,
+        .symbols_len = 0,
+        .symbols_capacity = 0,
+        .relocations_data = 0,
+        .relocations_len = 0,
+        .relocations_capacity = 0,
+        .names_data = 0,
+        .names_len = 0,
+        .names_capacity = 0,
+        .text_data = 0,
+        .text_len = 0,
+        .data_data = 0,
+        .data_len = 0,
+        .tls_data = 0,
+        .tls_len = 0,
+    }
+}
+
+// Pool views and write-back setters.
+fn sections_of(obj: &Object) -> list.List[Section] {
+    return list.List[Section]{ .data = obj.sections_data, .len = obj.sections_len, .capacity = obj.sections_capacity }
+}
+
+fn set_sections(obj: &mut Object, items: list.List[Section]) {
+    obj.sections_data = items.data
+    obj.sections_len = items.len
+    obj.sections_capacity = items.capacity
+}
+
+fn symbols_of(obj: &Object) -> list.List[Symbol] {
+    return list.List[Symbol]{ .data = obj.symbols_data, .len = obj.symbols_len, .capacity = obj.symbols_capacity }
+}
+
+fn set_symbols(obj: &mut Object, items: list.List[Symbol]) {
+    obj.symbols_data = items.data
+    obj.symbols_len = items.len
+    obj.symbols_capacity = items.capacity
+}
+
+fn relocations_of(obj: &Object) -> list.List[Relocation] {
+    return list.List[Relocation]{ .data = obj.relocations_data, .len = obj.relocations_len, .capacity = obj.relocations_capacity }
+}
+
+fn set_relocations(obj: &mut Object, items: list.List[Relocation]) {
+    obj.relocations_data = items.data
+    obj.relocations_len = items.len
+    obj.relocations_capacity = items.capacity
+}
+
+fn names_of(obj: &Object) -> list.List[u8] {
+    return list.List[u8]{ .data = obj.names_data, .len = obj.names_len, .capacity = obj.names_capacity }
+}
+
+fn set_names(obj: &mut Object, items: list.List[u8]) {
+    obj.names_data = items.data
+    obj.names_len = items.len
+    obj.names_capacity = items.capacity
+}
+
+fn text_of(obj: &Object) -> list.List[u8] {
+    return list.List[u8]{ .data = obj.text_data, .len = obj.text_len, .capacity = obj.text_len }
+}
+
+fn set_text(obj: &mut Object, items: list.List[u8]) {
+    obj.text_data = items.data
+    obj.text_len = items.len
+}
+
+fn data_of(obj: &Object) -> list.List[u8] {
+    return list.List[u8]{ .data = obj.data_data, .len = obj.data_len, .capacity = obj.data_len }
+}
+
+fn set_data(obj: &mut Object, items: list.List[u8]) {
+    obj.data_data = items.data
+    obj.data_len = items.len
+}
+
+fn tls_of(obj: &Object) -> list.List[u8] {
+    return list.List[u8]{ .data = obj.tls_data, .len = obj.tls_len, .capacity = obj.tls_len }
+}
+
+fn set_tls(obj: &mut Object, items: list.List[u8]) {
+    obj.tls_data = items.data
+    obj.tls_len = items.len
+}
+
+// The object's source bytes.
+fn file_bytes(obj: &Object) -> []u8 {
+    return mem.raw_slice[u8](obj.file_data, obj.file_len)
+}
+
+fn name_bytes(obj: &Object, start: u32, len: u32) -> []u8 {
+    let buf = { names_of(&obj.*) }
+    let from = start as usize
+    if from + len as usize > buf.len { unreachable }
+    return mem.raw_slice[u8](buf.data + from, len as usize)
+}
+
+fn section_at(obj: &Object, index: usize) -> Section {
+    let items = { sections_of(&obj.*) }
+    if index >= items.len { unreachable }
+    return list.read_at[Section](items.data, index)
+}
+
+fn symbol_at(obj: &Object, index: usize) -> Symbol {
+    let items = { symbols_of(&obj.*) }
+    if index >= items.len { unreachable }
+    return list.read_at[Symbol](items.data, index)
+}
+
+fn relocation_at(obj: &Object, index: usize) -> Relocation {
+    let items = { relocations_of(&obj.*) }
+    if index >= items.len { unreachable }
+    return list.read_at[Relocation](items.data, index)
+}
+
+fn section_name(obj: &Object, sec: &Section) -> []u8 {
+    return name_bytes(obj, sec.name_start, sec.name_len)
+}
+
+fn symbol_name(obj: &Object, sym: &Symbol) -> []u8 {
+    return name_bytes(obj, sym.name_start, sym.name_len)
+}
+
+fn relocation_symbol(obj: &Object, rel: &Relocation) -> []u8 {
+    return name_bytes(obj, rel.symbol_start, rel.symbol_len)
+}
+
+fn section_content(sec: &Section) -> []u8 {
+    return mem.raw_slice[u8](sec.content_data, sec.content_len)
+}
+
+// Size of the first section named `name`, or 0.
+fn section_size(obj: &Object, name: String) -> u64 {
+    let total = { sections_of(&obj.*) }
+    mut i: usize = 0
+    while i < total.len {
+        let sec = list.read_at[Section](total.data, i)
+        let sec_name = name_bytes(obj, sec.name_start, sec.name_len)
+        if string_eq(sec_name, name) { return sec.size }
+        i += 1 as usize
+    }
+    return 0
+}
+
+// Index of the first section named `name`, or -1.
+fn find_section(obj: &Object, name: String) -> i64 {
+    let total = { sections_of(&obj.*) }
+    mut i: usize = 0
+    while i < total.len {
+        let sec = list.read_at[Section](total.data, i)
+        let sec_name = name_bytes(obj, sec.name_start, sec.name_len)
+        if string_eq(sec_name, name) { return i as i64 }
+        i += 1 as usize
+    }
+    return -1
+}
+
+test "tags keep their seed spellings" {
+    assert(format_name(format_elf64) == "elf64")
+    assert(format_name(format_pe_coff) == "pe_coff")
+    assert(binding_name(binding_local) == "local")
+    assert(binding_name(binding_global) == "global")
+    assert(binding_name(binding_weak) == "weak")
+    assert(reloc_name(reloc_pc32) == "pc32")
+    assert(reloc_name(reloc_addr64) == "addr64")
+    assert(reloc_name(reloc_abs32) == "abs32")
+    assert(reloc_name(reloc_secrel32) == "secrel32")
+    assert(reloc_name(reloc_tpoff32) == "tpoff32")
+    assert(error_name(err_object_missing) == "ObjectMissing")
+    assert(error_name(err_object_read_failed) == "ObjectReadFailed")
+}
+
+test "object pools start empty and round-trip through the setters" {
+    region work {
+        mut obj = new_object(format_elf64, 0, 0)
+        assert(obj.sections_len == 0)
+        assert(obj.symbols_len == 0)
+        assert(obj.relocations_len == 0)
+        assert(obj.names_len == 0)
+
+        let sections = list.new[Section]()
+        { set_sections(&mut obj, sections) }
+        let symbols = list.new[Symbol]()
+        { set_symbols(&mut obj, symbols) }
+        let relocs = list.new[Relocation]()
+        { set_relocations(&mut obj, relocs) }
+        let names = list.new[u8]()
+        { set_names(&mut obj, names) }
+        assert(sections_of(&obj).len == 0)
+        assert(symbols_of(&obj).len == 0)
+        assert(relocations_of(&obj).len == 0)
+        assert(names_of(&obj).len == 0)
+        assert(section_size(&obj, ".text") == 0)
+        assert(find_section(&obj, ".text") == -1)
+    }
+}
