@@ -1,0 +1,340 @@
+// Executable emission parity: merged images are laid out into ELF64 and PE
+// binaries and compared against the seed linker byte-for-byte.
+
+import be_ferro_elf
+import be_ferro_link
+import be_ferro_pe
+import be_ferro_reader
+import be_ferro_resolver
+import be_ferro_types
+import lib::fs
+import lib::list
+import lib::mem
+import lib::string_builder
+import ir
+import obj_elf
+import obj_pe
+import reader
+import x86
+
+struct BytesRef {
+    addr: usize,
+    len: usize,
+}
+
+fn ref_of(bytes: []u8) -> BytesRef {
+    if bytes.len == 0 { return BytesRef{ .addr = 0, .len = 0 } }
+    return BytesRef{ .addr = unsafe { (&bytes[0]) as usize }, .len = bytes.len as usize }
+}
+
+fn bytes_of(reference: &BytesRef) -> []u8 {
+    return mem.raw_slice[u8](reference.addr, reference.len)
+}
+
+fn put_text(out: &mut list.List[u8], text: String) -> bool {
+    let result = { string_builder.append(out, text) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn put_u64(out: &mut list.List[u8], value: u64) -> bool {
+    let result = { string_builder.append_u64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn put_hex(out: &mut list.List[u8], bytes: []u8) -> bool {
+    let digits = "0123456789abcdef"
+    let len = bytes.len as usize
+    mut i: usize = 0
+    while i < len {
+        let b = bytes[i]
+        let hi = digits[(b / 16) as usize]
+        let lo = digits[(b % 16) as usize]
+        let _ = string_builder.append_byte(out, hi)
+        let _ = string_builder.append_byte(out, lo)
+        i += 1 as usize
+    }
+    return true
+}
+
+fn next_token(line: []u8, pos: &mut usize, start: &mut usize, end: &mut usize) -> bool {
+    let total = line.len as usize
+    mut p = pos.*
+    while p < total && line[p] == ' ' { p += 1 as usize }
+    if p >= total {
+        pos.* = p
+        return false
+    }
+    let token_start = p
+    while p < total && line[p] != ' ' { p += 1 as usize }
+    start.* = token_start
+    end.* = p
+    pos.* = p
+    return true
+}
+
+fn bytes_eq(a: []u8, b: []u8) -> bool {
+    if a.len != b.len { return false }
+    mut i: usize = 0
+    let total = a.len as usize
+    while i < total {
+        if a[i] != b[i] { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn text_starts(s: []u8, prefix: String) -> bool {
+    let prefix_len = prefix.len as usize
+    if (s.len as usize) < prefix_len { return false }
+    return bytes_eq(s[0..prefix_len], prefix)
+}
+
+fn push_ref(items: &mut list.List[BytesRef], value: BytesRef) {
+    { let _ = list.append[BytesRef](items, value) }
+}
+
+fn read_programs(paths: &list.List[BytesRef], objects: &mut list.List[be_ferro_types.Object], status: &mut u8) {
+    let count = paths.len
+    mut i: usize = 0
+    while i < count {
+        let reference = list.get[BytesRef](paths, i)
+        let path = bytes_of(&reference)
+        mut obj = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+        let read_status = { be_ferro_reader.read_object(path, &mut obj) }
+        if read_status != be_ferro_types.ok_error() {
+            status.* = read_status
+            return
+        }
+        { let _ = list.append_raw[be_ferro_types.Object](objects, unsafe { (&obj) as usize }) }
+        i += 1 as usize
+    }
+    status.* = be_ferro_types.ok_error()
+}
+
+fn object_symbols(cg: &x86.CodeGen) -> list.List[obj_elf.Symbol] {
+    mut symbols = list.new[obj_elf.Symbol]()
+    let total = { x86.symbol_count(cg) }
+    let binding = { obj_elf.global_binding() }
+    mut i: usize = 0
+    while i < total {
+        let source = { x86.symbol_at(cg, i) }
+        let row = obj_elf.Symbol{
+            .name_start = source.name_start,
+            .name_len = source.name_len,
+            .section_idx = source.section_idx,
+            .value = source.value,
+            .size = source.size,
+            .binding = binding,
+            .is_func = source.is_func,
+        }
+        let src = unsafe { ((&row) as usize) }
+        { let _ = list.append_raw(&mut symbols, src) }
+        i += 1 as usize
+    }
+    return symbols
+}
+
+fn object_relocs(cg: &x86.CodeGen) -> list.List[obj_elf.Reloc] {
+    mut relocs = list.new[obj_elf.Reloc]()
+    let total = { x86.reloc_count(cg) }
+    mut i: usize = 0
+    while i < total {
+        let source = { x86.reloc_at(cg, i) }
+        let row = obj_elf.Reloc{
+            .section_idx = source.section_idx,
+            .offset = source.offset,
+            .name_start = source.name_start,
+            .name_len = source.name_len,
+            .kind = source.kind,
+            .addend = source.addend,
+        }
+        let src = unsafe { ((&row) as usize) }
+        { let _ = list.append_raw(&mut relocs, src) }
+        i += 1 as usize
+    }
+    return relocs
+}
+
+fn emit_runtime(wfir_path: []u8, bin_path: String) -> u8 {
+    mut source: []u8 = mem.raw_slice[u8](0, 0)
+    let read = { fs.slurp_file(wfir_path, &mut source) }
+    if match read { Ok(_) => false, Err(_) => true } { return be_ferro_types.object_missing_error() }
+
+    mut mod = ir.new(ir.linux_target())
+    mut diag = reader.Diagnostic{ .kind = 0, .line = 0, .column = 0, .msg_data = 0, .msg_len = 0, .msg_capacity = 0 }
+    let ok = { reader.parse_module(&mut mod, source, &mut diag) }
+    if !ok { return be_ferro_types.object_read_failed_error() }
+
+    mut cg = x86.init()
+    { x86.emit_module(&mut cg, &mod) }
+    if x86.status_of(&cg) != x86.status_ok() { return be_ferro_types.object_read_failed_error() }
+
+    let symbols = { object_symbols(&cg) }
+    let relocs = { object_relocs(&cg) }
+    let text = { x86.text_of(&cg) }
+    let data = { x86.data_of(&cg) }
+    let names = { x86.names_of(&cg) }
+    mut out = list.new[u8]()
+    if mod.target == ir.windows_target() {
+        let written = { obj_pe.write_object(&mut out, &text, &data, &names, 0, &symbols, &relocs) }
+        if match written { Ok(_) => false, Err(_) => true } { return be_ferro_types.object_read_failed_error() }
+    } else {
+        let written = { obj_elf.write_object(&mut out, &text, &data, &names, 0, &symbols, &relocs) }
+        if match written { Ok(_) => false, Err(_) => true } { return be_ferro_types.object_read_failed_error() }
+    }
+    let bytes = { mem.raw_slice[u8](out.data, out.len) }
+    let stored = { fs.write_file(bin_path, bytes) }
+    if match stored { Ok(_) => false, Err(_) => true } { return be_ferro_types.write_failed_error() }
+    return be_ferro_types.ok_error()
+}
+
+fn build_image(program_paths: &list.List[BytesRef], wfir_path: []u8, image: &mut be_ferro_types.MergedImage) -> u8 {
+    mut objects = { list.new[be_ferro_types.Object]() }
+    mut status: u8 = be_ferro_types.ok_error()
+    { read_programs(program_paths, &mut objects, &mut status) }
+    if status != be_ferro_types.ok_error() { return status }
+    mut program = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+    let merged = { be_ferro_link.merge_program_objects(objects, &mut program) }
+    if merged != be_ferro_types.ok_error() { return merged }
+
+    let bin_path = "zig-out/ferro_exec_wfr_tmp.bin"
+    let emit = { emit_runtime(wfir_path, bin_path) }
+    if emit != be_ferro_types.ok_error() { return emit }
+    mut runtime = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+    let rt_status = { be_ferro_reader.read_object(bin_path, &mut runtime) }
+    { let _ = fs.delete_file(bin_path) }
+    if rt_status != be_ferro_types.ok_error() { return rt_status }
+
+    mut resolved = be_ferro_types.new_resolved_symbols()
+    let resolve_status = { be_ferro_resolver.resolve_symbols(&program, &runtime, program.format, &mut resolved) }
+    if resolve_status != be_ferro_types.ok_error() { return resolve_status }
+    return { be_ferro_link.apply_relocations(&program, &runtime, &resolved, program.format, image) }
+}
+
+fn run_case(out: &mut list.List[u8], case_id: []u8, gui: bool, program_paths: &list.List[BytesRef], wfir_path: []u8) -> bool {
+    if !put_text(out, "case ") { return false }
+    if !put_text(out, case_id) { return false }
+    if !put_text(out, if gui { " pe-gui\n" } else { " pe\n" }) { return false }
+
+    mut image = be_ferro_types.new_merged_image()
+    let status = { build_image(program_paths, wfir_path, &mut image) }
+    if status != be_ferro_types.ok_error() {
+        if !put_text(out, "status ") { return false }
+        if !put_text(out, be_ferro_types.error_name(status)) { return false }
+        return put_text(out, "\n")
+    }
+
+    mut produced: Result[[]u8, u8] = Err(be_ferro_types.undefined_symbol_error())
+    if gui {
+        produced = be_ferro_pe.write_executable_pe(&image, "_main", true)
+    } else {
+        if program_paths.len == 0 { return false }
+        let first = { list.get[BytesRef](program_paths, 0) }
+        let path = { bytes_of(&first) }
+        mut probe: []u8 = mem.raw_slice[u8](0, 0)
+        let read = { fs.slurp_file(path, &mut probe) }
+        if match read { Ok(_) => false, Err(_) => true } { return false }
+        let is_elf = probe.len >= 4 && probe[0] == 127 && probe[1] == 'E' && probe[2] == 'L' && probe[3] == 'F'
+        if is_elf {
+            produced = be_ferro_elf.write_executable_elf(&image, "_main")
+        } else {
+            produced = be_ferro_pe.write_executable_pe(&image, "_main", false)
+        }
+    }
+
+    match produced {
+        Ok(buf) => {
+            let n: usize = buf.len as usize
+            if !put_text(out, "status ok\nbytes ") { return false }
+            if !put_u64(out, n as u64) { return false }
+            if !put_text(out, "\n") { return false }
+            if !put_hex(out, buf) { return false }
+            return put_text(out, "\n")
+        },
+        Err(code) => {
+            if !put_text(out, "status ") { return false }
+            if !put_text(out, be_ferro_types.error_name(code)) { return false }
+            return put_text(out, "\n")
+        },
+    }
+}
+
+fn run_manifest(manifest_path: String, out: &mut list.List[u8]) -> bool {
+    mut manifest: []u8 = mem.raw_slice[u8](0, 0)
+    let read = { fs.slurp_file(manifest_path, &mut manifest) }
+    if match read { Ok(_) => false, Err(_) => true } { return false }
+    if !put_text(out, "wfr-ferro-exec 1\n") { return false }
+
+    let total = manifest.len as usize
+    mut cursor: usize = 0
+    mut count: usize = 0
+    while cursor < total {
+        let line_start = cursor
+        while cursor < total && manifest[cursor] != '\n' { cursor += 1 as usize }
+        mut line_end = cursor
+        if line_end > line_start && manifest[line_end - 1] == '\r' { line_end -= 1 as usize }
+        if cursor < total { cursor += 1 as usize }
+        if line_end == line_start { continue }
+        let line = manifest[line_start..line_end]
+        if line[0] == '#' { continue }
+
+        mut pos: usize = 0
+        mut start: usize = 0
+        mut end: usize = 0
+        let have_verb = { next_token(line, &mut pos, &mut start, &mut end) }
+        if !have_verb { continue }
+        let verb = line[start..end]
+        let have_id = { next_token(line, &mut pos, &mut start, &mut end) }
+        if !have_id { return false }
+        let case_id = line[start..end]
+
+        mut program_paths = { list.new[BytesRef]() }
+        mut wfir_path: []u8 = ""
+        mut more = { next_token(line, &mut pos, &mut start, &mut end) }
+        while more {
+            let token = line[start..end]
+            let token_len = token.len as usize
+            if text_starts(token, "wfir=") {
+                wfir_path = token[5..token_len]
+            } else {
+                { push_ref(&mut program_paths, ref_of(token)) }
+            }
+            more = { next_token(line, &mut pos, &mut start, &mut end) }
+        }
+        if wfir_path.len == 0 { return false }
+
+        let ok = if string_eq(verb, "exec") {
+            run_case(out, case_id, false, &program_paths, wfir_path)
+        } else if string_eq(verb, "execgui") {
+            run_case(out, case_id, true, &program_paths, wfir_path)
+        } else {
+            false
+        }
+        if !ok { return false }
+        count += 1 as usize
+    }
+    print("ferro exec parity: " + itoa(count as i64) + " cases match the seed linker")
+    return true
+}
+
+test "executable emission matches the seed linker" {
+    let baseline = mem.allocation_count()
+    region work {
+        mut expected: []u8 = mem.raw_slice[u8](0, 0)
+        let expected_read = { fs.slurp_file("tests/parity/ferro/exec_expected.txt", &mut expected) }
+        assert(match expected_read { Ok(_) => true, Err(_) => false })
+
+        mut out = string_builder.new()
+        { assert(run_manifest("libs/backend/src/wfr/be_ferro_exec_parity.manifest", &mut out)) }
+        let written = { string_builder.bytes(&out) }
+        if !string_eq(written, expected) {
+            print("ferro exec parity: record mismatch")
+            print("--- expected ---")
+            print(expected)
+            print("--- actual ---")
+            print(written)
+            assert(false)
+        }
+    }
+    assert(mem.allocation_count() == baseline)
+}

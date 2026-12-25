@@ -1,0 +1,349 @@
+// ELF64 executable emission.
+
+import be_ferro_types
+import lib::fs
+import lib::list
+import lib::mem
+
+struct ElfIdent {
+    magic0: u8,
+    magic1: u8,
+    magic2: u8,
+    magic3: u8,
+    class: u8,
+    data: u8,
+    version: u8,
+    os_abi: u8,
+    abi_version: u8,
+    pad0: u8,
+    pad1: u8,
+    pad2: u8,
+    pad3: u8,
+    pad4: u8,
+    pad5: u8,
+    pad6: u8,
+}
+
+struct Elf64Ehdr {
+    e_ident: ElfIdent,
+    e_type: u16,
+    e_machine: u16,
+    e_version: u32,
+    e_entry: u64,
+    e_phoff: u64,
+    e_shoff: u64,
+    e_flags: u32,
+    e_ehsize: u16,
+    e_phentsize: u16,
+    e_phnum: u16,
+    e_shentsize: u16,
+    e_shnum: u16,
+    e_shstrndx: u16,
+}
+
+struct Elf64Phdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+fn put_u16(buf: []u8, off: usize, value: u16) {
+    buf[off] = (value % 256) as u8
+    buf[off + 1] = ((value / 256) % 256) as u8
+}
+
+fn put_u32(buf: []u8, off: usize, value: u32) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 4 {
+        buf[off + i] = (rest % 256) as u8
+        rest = rest / 256
+        i += 1 as usize
+    }
+}
+
+fn put_u64(buf: []u8, off: usize, value: u64) {
+    mut rest = value
+    mut i: usize = 0
+    while i < 8 {
+        buf[off + i] = (rest % 256) as u8
+        rest = rest / 256
+        i += 1 as usize
+    }
+}
+
+fn read_u32(buf: []u8, off: usize) -> u32 {
+    let b0 = buf[off] as u32
+    let b1 = buf[off + 1] as u32
+    let b2 = buf[off + 2] as u32
+    let b3 = buf[off + 3] as u32
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216
+}
+
+fn read_u64(buf: []u8, off: usize) -> u64 {
+    mut value: u64 = 0
+    mut i: usize = 0
+    mut shift: u64 = 1
+    while i < 8 {
+        value = value + (buf[off + i] as u64) * shift
+        shift = shift * 256
+        i += 1 as usize
+    }
+    return value
+}
+
+fn copy_bytes(dst: []u8, dst_off: usize, src: []u8) {
+    let len = src.len as usize
+    mut i: usize = 0
+    while i < len {
+        dst[dst_off + i] = src[i]
+        i += 1 as usize
+    }
+}
+
+fn align_up(value: u64, alignment: u64) -> u64 {
+    if alignment == 0 { return value }
+    let rem = value % alignment
+    if rem == 0 { return value }
+    return value + (alignment - rem)
+}
+
+fn i64_as_u64(value: i64) -> u64 {
+    return value as u64
+}
+
+fn build_start_stub(main_addr: u64, stub_addr: u64) -> []u8 {
+    let stub_addr_raw = { mem.alloc(14) }
+    let stub = { mem.raw_slice[u8](stub_addr_raw, 14) }
+    stub[0] = 0xe8
+    let disp = main_addr as i64 - stub_addr as i64 - 5
+    { put_u32(stub, 1, disp as u32) }
+    stub[5] = 0x89
+    stub[6] = 0xc7
+    stub[7] = 0xb8
+    stub[8] = 0x3c
+    stub[9] = 0x00
+    stub[10] = 0x00
+    stub[11] = 0x00
+    stub[12] = 0x0f
+    stub[13] = 0x05
+    return stub
+}
+
+fn build_tls_start_stub(main_addr: u64, init_tls_addr: u64, stub_addr: u64, phdr_vaddr: u64, phdr_count: u16) -> []u8 {
+    let stub_addr_raw = { mem.alloc(34) }
+    let stub = { mem.raw_slice[u8](stub_addr_raw, 34) }
+    stub[0] = 0x48
+    stub[1] = 0xbf
+    { put_u64(stub, 2, phdr_vaddr) }
+    stub[10] = 0xbe
+    { put_u32(stub, 11, phdr_count as u32) }
+
+    stub[15] = 0xe8
+    let init_disp = init_tls_addr as i64 - (stub_addr + 15) as i64 - 5
+    { put_u32(stub, 16, init_disp as u32) }
+
+    stub[20] = 0xe8
+    let main_disp = main_addr as i64 - (stub_addr + 20) as i64 - 5
+    { put_u32(stub, 21, main_disp as u32) }
+
+    stub[25] = 0x89
+    stub[26] = 0xc7
+    stub[27] = 0xb8
+    stub[28] = 0x3c
+    stub[29] = 0
+    stub[30] = 0
+    stub[31] = 0
+    stub[32] = 0x0f
+    stub[33] = 0x05
+    return stub
+}
+
+fn zero_bytes(buf: []u8) {
+    mut i: usize = 0
+    let len = buf.len as usize
+    while i < len {
+        buf[i] = 0
+        i += 1 as usize
+    }
+}
+
+fn find_symbol(image: &be_ferro_types.MergedImage, name: []u8, out: &mut be_ferro_types.ResolvedSymbol) -> bool {
+    let symbols = { be_ferro_types.image_symbols(image) }
+    return { be_ferro_types.table_find_symbol(&symbols, name, out) }
+}
+
+fn write_executable_elf(image: &be_ferro_types.MergedImage, entry_symbol: []u8) -> Result[[]u8, u8] {
+    mut entry = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+    if !find_symbol(image, entry_symbol, &mut entry) {
+        return Err(be_ferro_types.undefined_symbol_error())
+    }
+
+    let text = { be_ferro_types.image_text(image) }
+    let data = { be_ferro_types.image_data(image) }
+    let tls = { be_ferro_types.image_tls(image) }
+    let text_size = text.len as u64
+    let data_size = data.len as u64
+    let emit_tls = tls.len > 0 || image.tls_zero_fill_size > 0
+
+    let ehdr_size: u64 = 64
+    let phdr_count: u64 = if emit_tls { 4 as u64 } else { 2 as u64 }
+    let phdr_size: u64 = 56 * phdr_count
+    let header_size: u64 = ehdr_size + phdr_size
+    let image_base: u64 = 4194304
+    let text_vaddr: u64 = image_base + header_size
+    let start_offset = text_size
+
+    mut stub: []u8 = mem.raw_slice[u8](0, 0)
+    if emit_tls {
+        mut init_tls = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
+        if !find_symbol(image, "wfr_std_init_tls", &mut init_tls) {
+            return Err(be_ferro_types.undefined_symbol_error())
+        }
+        stub = build_tls_start_stub(entry.value, init_tls.value, start_offset, image_base + ehdr_size, phdr_count as u16)
+    } else {
+        stub = build_start_stub(entry.value, start_offset)
+    }
+
+    let full_text_size = text_size + stub.len as u64
+    let full_text_addr = { mem.alloc(full_text_size as usize) }
+    let full_text = { mem.raw_slice[u8](full_text_addr, full_text_size as usize) }
+    { copy_bytes(full_text, 0, text) }
+    { copy_bytes(full_text, text_size as usize, stub) }
+
+    let text_file_off = header_size
+    let unaligned_data_file_off = text_file_off + full_text_size
+    let data_file_off = align_up(unaligned_data_file_off, 4096)
+    let data_vaddr = image_base + data_file_off
+    let tls_file_off = if emit_tls { align_up(data_file_off + data_size, 4096) } else { data_file_off + data_size }
+    let tls_vaddr = image_base + tls_file_off
+    let total_size = tls_file_off + tls.len as u64
+
+    let buf_addr = { mem.alloc(total_size as usize) }
+    let buf = { mem.raw_slice[u8](buf_addr, total_size as usize) }
+    { zero_bytes(buf) }
+
+    // ELF header
+    buf[0] = 127
+    buf[1] = 69
+    buf[2] = 76
+    buf[3] = 70
+    buf[4] = 2
+    buf[5] = 1
+    buf[6] = 1
+    { put_u16(buf, 16, 2) }
+    { put_u16(buf, 18, 62) }
+    { put_u32(buf, 20, 1) }
+    { put_u64(buf, 24, text_vaddr + start_offset) }
+    { put_u64(buf, 32, ehdr_size) }
+    { put_u64(buf, 40, 0) }
+    { put_u32(buf, 48, 0) }
+    { put_u16(buf, 52, 64) }
+    { put_u16(buf, 54, 56) }
+    { put_u16(buf, 56, phdr_count as u16) }
+    { put_u16(buf, 58, 64) }
+    { put_u16(buf, 60, 0) }
+    { put_u16(buf, 62, 0) }
+
+    mut pos: usize = ehdr_size as usize
+    // PT_LOAD .text
+    { put_u32(buf, pos, 1) }
+    { put_u32(buf, pos + 4, 5) }
+    if emit_tls {
+        { put_u64(buf, pos + 8, 0) }
+        { put_u64(buf, pos + 16, image_base) }
+        { put_u64(buf, pos + 24, image_base) }
+        { put_u64(buf, pos + 32, text_file_off + full_text_size) }
+        { put_u64(buf, pos + 40, text_file_off + full_text_size) }
+    } else {
+        { put_u64(buf, pos + 8, text_file_off) }
+        { put_u64(buf, pos + 16, text_vaddr) }
+        { put_u64(buf, pos + 24, text_vaddr) }
+        { put_u64(buf, pos + 32, full_text_size) }
+        { put_u64(buf, pos + 40, full_text_size) }
+    }
+    { put_u64(buf, pos + 48, 4096) }
+    pos = pos + 56
+
+    // PT_LOAD .data
+    { put_u32(buf, pos, 1) }
+    { put_u32(buf, pos + 4, 6) }
+    { put_u64(buf, pos + 8, data_file_off) }
+    { put_u64(buf, pos + 16, data_vaddr) }
+    { put_u64(buf, pos + 24, data_vaddr) }
+    { put_u64(buf, pos + 32, data_size) }
+    { put_u64(buf, pos + 40, data_size + image.bss_size) }
+    { put_u64(buf, pos + 48, 4096) }
+    pos = pos + 56
+
+    if emit_tls {
+        { put_u32(buf, pos, 1) }
+        { put_u32(buf, pos + 4, 4) }
+        { put_u64(buf, pos + 8, tls_file_off) }
+        { put_u64(buf, pos + 16, tls_vaddr) }
+        { put_u64(buf, pos + 24, tls_vaddr) }
+        { put_u64(buf, pos + 32, tls.len as u64) }
+        { put_u64(buf, pos + 40, tls.len as u64) }
+        { put_u64(buf, pos + 48, 4096) }
+        pos = pos + 56
+
+        { put_u32(buf, pos, 7) }
+        { put_u32(buf, pos + 4, 4) }
+        { put_u64(buf, pos + 8, tls_file_off) }
+        { put_u64(buf, pos + 16, tls_vaddr) }
+        { put_u64(buf, pos + 24, tls_vaddr) }
+        { put_u64(buf, pos + 32, tls.len as u64) }
+        { put_u64(buf, pos + 40, tls.len as u64 + image.tls_zero_fill_size) }
+        { put_u64(buf, pos + 48, image.tls_alignment) }
+        pos = pos + 56
+    }
+
+    { copy_bytes(buf, text_file_off as usize, full_text) }
+    let abs32 = { be_ferro_types.image_abs32_sites(image) }
+    mut i: usize = 0
+    while i < abs32.len {
+        let site = { list.get[u64](&abs32, i) }
+        let off = text_file_off as usize + site as usize
+        let cur = { read_u32(buf, off) }
+        let patched = cur + text_vaddr as u32
+        { put_u32(buf, off, patched) }
+        i += 1 as usize
+    }
+
+    { copy_bytes(buf, data_file_off as usize, data) }
+    let addr64 = { be_ferro_types.image_addr64_sites(image) }
+    i = 0
+    while i < addr64.len {
+        let site = { list.get[u64](&addr64, i) }
+        let off = data_file_off as usize + site as usize
+        let cur = { read_u64(buf, off) }
+        let patched = cur + text_vaddr
+        { put_u64(buf, off, patched) }
+        i += 1 as usize
+    }
+
+    if emit_tls {
+        { copy_bytes(buf, tls_file_off as usize, tls) }
+    }
+
+    return Ok(buf)
+}
+
+fn write_executable_elf_to_file(image: &be_ferro_types.MergedImage, entry_symbol: []u8, path: String) -> u8 {
+    let bytes = { write_executable_elf(image, entry_symbol) }
+    match bytes {
+        Ok(buf) => {
+            let result = { fs.write_file(path, buf) }
+            return match result {
+                Ok(_) => be_ferro_types.ok_error(),
+                Err(_) => be_ferro_types.write_failed_error(),
+            }
+        },
+        Err(code) => { return code },
+    }
+}

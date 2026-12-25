@@ -1,0 +1,7 @@
+# Executable emission corpus. One case per target shape so the ELF/PE writers
+# are pinned byte-for-byte to the seed linker.
+exec hello_linux tests/parity/snapshots/linux_x86_64/examples/hello/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+exec hello_windows tests/parity/snapshots/windows_x86_64/examples/hello/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+exec pair_linux tests/parity/snapshots/linux_x86_64/examples/hello/module.o tests/parity/snapshots/linux_x86_64/examples/globals/module.o wfir=tests/parity/wfir/ferro_link_runtime_linux.wfir
+exec pair_windows tests/parity/snapshots/windows_x86_64/examples/hello/module.obj tests/parity/snapshots/windows_x86_64/examples/globals/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
+execgui hello_windows_gui tests/parity/snapshots/windows_x86_64/examples/hello/module.obj wfir=tests/parity/wfir/ferro_link_runtime_windows.wfir
