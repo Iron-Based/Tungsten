@@ -8,10 +8,13 @@
 // function, so its first ABI parameter is the hidden environment pointer; the
 // frontend's extern declarations carry that slot explicitly and pass null
 // (docs/wfr_abi.md §18).
-//
-// Linking is still the seed Ferro until the linker port: `wfr_abi_host_link_entry`
-// forwards to the host archive's `wfr_abi_host_link`.
 
+import be_ferro_elf
+import be_ferro_link
+import be_ferro_pe
+import be_ferro_reader
+import be_ferro_resolver
+import be_ferro_types
 import ir
 import lib::list
 import lib::mem
@@ -337,13 +340,137 @@ fn wfr_abi_host_destroy(handle: u32) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Link (seed Ferro until the linker port)
+// Link
 // ---------------------------------------------------------------------------
 
-extern fn wfr_abi_host_link(objects: &ByteSlice, object_count: usize, archives: &ByteSlice, archive_count: usize, output_path: &u8, output_path_len: usize, target: u32, diagnostics: &mut Diagnostic, diagnostic_capacity: usize, diagnostic_count: &mut usize) -> i32
+fn slice_to_string(data: &u8, len: usize) -> String {
+    return mem.raw_slice[u8](unsafe { data as usize }, len)
+}
+
+fn copy_slice_path(slice: &ByteSlice) -> String {
+    return slice_to_string(slice.data, slice.len)
+}
+
+fn target_format(target: u32) -> u8 {
+    if target == 1 { return be_ferro_types.pe_coff_format() }
+    return be_ferro_types.elf64_format()
+}
+
+fn link_error_status(code: u8) -> i32 {
+    if code == be_ferro_types.object_missing_error() { return status_invalid_argument() }
+    if code == be_ferro_types.runtime_lib_missing_error() { return status_invalid_argument() }
+    if code == be_ferro_types.object_read_failed_error() { return status_link_failed() }
+    if code == be_ferro_types.undefined_symbol_error() { return status_link_failed() }
+    if code == be_ferro_types.relocation_failed_error() { return status_link_failed() }
+    if code == be_ferro_types.write_failed_error() { return status_link_failed() }
+    return status_link_failed()
+}
+
+fn link_error_code(code: u8) -> u32 {
+    if code == be_ferro_types.undefined_symbol_error() { return diag_link() }
+    if code == be_ferro_types.relocation_failed_error() { return diag_link() }
+    if code == be_ferro_types.object_missing_error() { return diag_argument() }
+    if code == be_ferro_types.runtime_lib_missing_error() { return diag_argument() }
+    if code == be_ferro_types.object_read_failed_error() { return diag_link() }
+    if code == be_ferro_types.write_failed_error() { return diag_link() }
+    return diag_link()
+}
+
+fn link_error_message(code: u8) -> String {
+    return be_ferro_types.error_name(code)
+}
 
 fn wfr_abi_host_link_entry(objects: &ByteSlice, object_count: usize, archives: &ByteSlice, archive_count: usize, output_path: &u8, output_path_len: usize, target: u32, diagnostics: &mut Diagnostic, diagnostic_capacity: usize, diagnostic_count: &mut usize) -> i32 {
-    return wfr_abi_host_link(objects, object_count, archives, archive_count, output_path, output_path_len, target, diagnostics, diagnostic_capacity, diagnostic_count)
+    diagnostic_count.* = 0
+    if object_count == 0 || archive_count == 0 || output_path_len == 0 || target > 1 {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, diag_argument(), "invalid link arguments or target")
+        return status_invalid_argument()
+    }
+
+    let out_path = mem.raw_slice[u8](unsafe { output_path as usize }, output_path_len)
+    let fmt = target_format(target)
+
+    mut program_objects = list.new[be_ferro_types.Object]()
+    mut i: usize = 0
+    while i < object_count {
+        let slice = unsafe { ((objects as usize) + i * 16) as &ByteSlice }
+        let path = copy_slice_path(slice)
+        mut obj = be_ferro_types.new_object(fmt, 0, 0)
+        let status = { be_ferro_reader.read_object(path, &mut obj) }
+        if status != be_ferro_types.ok_error() {
+            put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(status), link_error_message(status))
+            return link_error_status(status)
+        }
+        let src = unsafe { (&obj) as usize }
+        { let _ = list.append_raw[be_ferro_types.Object](&mut program_objects, src) }
+        i += 1 as usize
+    }
+
+    mut program = be_ferro_types.new_object(fmt, 0, 0)
+    let merged = { be_ferro_link.merge_program_objects(program_objects, &mut program) }
+    if merged != be_ferro_types.ok_error() {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(merged), link_error_message(merged))
+        return link_error_status(merged)
+    }
+
+    mut runtime = be_ferro_types.new_object(fmt, 0, 0)
+    if archive_count == 1 {
+        let slice = unsafe { (archives as usize) as &ByteSlice }
+        let path = copy_slice_path(slice)
+        let status = { be_ferro_reader.read_object(path, &mut runtime) }
+        if status != be_ferro_types.ok_error() {
+            put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(status), link_error_message(status))
+            return link_error_status(status)
+        }
+    } else {
+        mut archives_list = list.new[be_ferro_types.Object]()
+        mut j: usize = 0
+        while j < archive_count {
+            let slice = unsafe { ((archives as usize) + j * 16) as &ByteSlice }
+            let path = copy_slice_path(slice)
+            mut archive_obj = be_ferro_types.new_object(fmt, 0, 0)
+            let status = { be_ferro_reader.read_archive_object(path, &mut archive_obj) }
+            if status != be_ferro_types.ok_error() {
+                put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(status), link_error_message(status))
+                return link_error_status(status)
+            }
+            let src = unsafe { (&archive_obj) as usize }
+            { let _ = list.append_raw[be_ferro_types.Object](&mut archives_list, src) }
+            j += 1 as usize
+        }
+        let status = { be_ferro_link.merge_canonical_archives(archives_list, &mut runtime) }
+        if status != be_ferro_types.ok_error() {
+            put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(status), link_error_message(status))
+            return link_error_status(status)
+        }
+    }
+
+    mut resolved = be_ferro_types.new_resolved_symbols()
+    let resolve_status = { be_ferro_resolver.resolve_symbols(&program, &runtime, target as u8, &mut resolved) }
+    if resolve_status != be_ferro_types.ok_error() {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(resolve_status), link_error_message(resolve_status))
+        return link_error_status(resolve_status)
+    }
+
+    mut image = be_ferro_types.new_merged_image()
+    let applied = { be_ferro_link.apply_relocations(&program, &runtime, &resolved, target as u8, &mut image) }
+    if applied != be_ferro_types.ok_error() {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(applied), link_error_message(applied))
+        return link_error_status(applied)
+    }
+
+    let entry = "_main"
+    mut write_status: u8 = be_ferro_types.ok_error()
+    if target == 1 {
+        write_status = { be_ferro_pe.write_executable_pe_to_file(&image, entry, false, out_path) }
+    } else {
+        write_status = { be_ferro_elf.write_executable_elf_to_file(&image, entry, out_path) }
+    }
+    if write_status != be_ferro_types.ok_error() {
+        put_diagnostic(diagnostics, diagnostic_capacity, diagnostic_count, 0, 0, link_error_code(write_status), link_error_message(write_status))
+        return link_error_status(write_status)
+    }
+    return status_ok()
 }
 
 // ---------------------------------------------------------------------------

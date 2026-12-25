@@ -1,0 +1,44 @@
+import be_ferro_link
+import be_ferro_pe
+import be_ferro_reader
+import be_ferro_resolver
+import be_ferro_types
+import lib::list
+import lib::fs
+
+extern fn wfr_std_print_i64(value: i64)
+
+fn show_len(data: []u8) {
+    wfr_std_print_i64(data.len as i64)
+}
+
+fn main() -> i32 {
+    mut obj = be_ferro_types.new_object(be_ferro_types.pe_coff_format(), 0, 0)
+    let s1 = { be_ferro_reader.read_object("wfr-bin/hello2.obj", &mut obj) }
+    if s1 != be_ferro_types.ok_error() { print("read obj fail") return 1 }
+    mut program_objects = list.new[be_ferro_types.Object]()
+    let src = unsafe { (&obj) as usize }
+    { let _ = list.append_raw[be_ferro_types.Object](&mut program_objects, src) }
+    mut program = be_ferro_types.new_object(be_ferro_types.pe_coff_format(), 0, 0)
+    let merged = { be_ferro_link.merge_program_objects(program_objects, &mut program) }
+    if merged != be_ferro_types.ok_error() { print("merge fail") return 2 }
+    mut runtime = be_ferro_types.new_object(be_ferro_types.pe_coff_format(), 0, 0)
+    let rs = { be_ferro_reader.read_object("zig-out/lib/wfr_std.lib", &mut runtime) }
+    if rs != be_ferro_types.ok_error() { print("read rt fail") return 3 }
+    mut resolved = be_ferro_types.new_resolved_symbols()
+    let resolve_status = { be_ferro_resolver.resolve_symbols(&program, &runtime, 1 as u8, &mut resolved) }
+    if resolve_status != be_ferro_types.ok_error() { print("resolve fail") return 4 }
+    mut image = be_ferro_types.new_merged_image()
+    let applied = { be_ferro_link.apply_relocations(&program, &runtime, &resolved, 1 as u8, &mut image) }
+    if applied != be_ferro_types.ok_error() { print("reloc fail") return 5 }
+
+    let bytes = { be_ferro_pe.write_executable_pe(&image, "_main", false) }
+    match bytes {
+        Ok(buf) => {
+            show_len(buf)
+            let result = { fs.write_file("wfr-bin/out.bin", buf) }
+            match result { Ok(_) => { print("write ok") return 0 } Err(_) => { print("write err") return 6 } }
+        }
+        Err(code) => { print("pe err") return 7 }
+    }
+}
