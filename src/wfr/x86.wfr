@@ -354,13 +354,39 @@ fn intern_name(cg: &mut CodeGen, bytes: []u8) -> u32 {
     return start
 }
 
-// Interns `_` + `bytes` (the object symbol spelling of a function) and
-// returns the start offset.
+// Runtime-contract functions keep their exact serialized spelling as the
+// object symbol (docs/wfr_abi.md §13); everything else gets the leading
+// function underscore.
+fn has_runtime_prefix(bytes: []u8) -> bool {
+    let prefix = "wfr_std_"
+    let plen = prefix.len as usize
+    if (bytes.len as usize) < plen { return false }
+    mut i: usize = 0
+    while i < plen {
+        if bytes[i] != prefix[i] { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+// Interns the object symbol spelling of a function and returns the start
+// offset: `_` + `bytes`, or `bytes` verbatim for runtime-contract names.
 fn intern_func_name(cg: &mut CodeGen, bytes: []u8) -> u32 {
     let start = cg.names_len as u32
-    push_name_byte(cg, '_')
+    if !has_runtime_prefix(bytes) {
+        push_name_byte(cg, '_')
+    }
     push_name_bytes(cg, bytes)
     return start
+}
+
+// The interned length of a function's object symbol: the underscore counts
+// except for runtime-contract names.
+fn func_symbol_len(bytes: []u8) -> u32 {
+    if has_runtime_prefix(bytes) {
+        return bytes.len as u32
+    }
+    return (bytes.len as u32) + 1
 }
 
 fn push_name_byte(cg: &mut CodeGen, value: u8) {
@@ -529,7 +555,7 @@ fn alloca_slot_count(func: ir.Function, inst: ir.Instruction) -> u32 {
 // Assign every parameter and SSA value a negative frame offset and return the
 // aligned frame size. Parameters come first, then one slot per producing
 // instruction (an alloca also reserves its data area above the pointer slot).
-fn assign_frame(cg: &mut CodeGen, func: ir.Function) -> u32 {
+fn assign_frame(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function) -> u32 {
     let insts = instructions_of(func)
     mut offsets = list.new[i32]()
     mut allocas = list.new[i32]()
@@ -568,9 +594,16 @@ fn assign_frame(cg: &mut CodeGen, func: ir.Function) -> u32 {
     set_value_offsets(cg, offsets)
     set_alloca_offsets(cg, allocas)
     let raw_size: u32 = 32 + (value_slots + alloca_data_slots) * 8
-    // Align to 16 then add 8: RSP is 8 mod 16 after push rbp, and calls need
-    // RSP 0 mod 16.
-    return ((raw_size + 7) / 16) * 16 + 8
+    // Round to 16, then add 8 for _main only: the entry stub calls _main
+    // with RSP ≡ 0 mod 16, so after push rbp it is ≡ 8 and the frame must
+    // keep calls at ≡ 0. Every other function enters at RSP ≡ 8 mod 16 (the
+    // caller's push), push rbp makes it ≡ 0, and a multiple-of-16 frame
+    // keeps its calls aligned.
+    let fname = ir.string_bytes(mod, func.name_start, func.name_len)
+    if fname.len == 4 && fname[0] == 109 && fname[1] == 97 && fname[2] == 105 && fname[3] == 110 {
+        return ((raw_size + 15) / 16) * 16 + 8
+    }
+    return ((raw_size + 15) / 16) * 16
 }
 
 // ---------------------------------------------------------------------------
@@ -1423,7 +1456,7 @@ fn emit_call(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: ir.In
     let extra_stack = emit_call_setup(cg, mod, func, inst, 1, inst.ops_len - 1)
     emit_byte(cg, 0xe8)
     let name_start = intern_func_name(cg, name)
-    reloc_text(cg, name_start, (name.len as u32) + 1, reloc_pc32, -4)
+    reloc_text(cg, name_start, func_symbol_len(name), reloc_pc32, -4)
     emit_i32(cg, 0)
     emit_stack_release(cg, extra_stack)
     if ir.produces_value(inst.opcode) {
@@ -1603,7 +1636,7 @@ fn emit_func_addr(cg: &mut CodeGen, mod: &ir.IrModule, func: ir.Function, inst: 
     emit_byte(cg, 0x8d)
     emit_byte(cg, 0x05)
     let name_start = intern_func_name(cg, name)
-    reloc_text(cg, name_start, (name.len as u32) + 1, reloc_pc32, -4)
+    reloc_text(cg, name_start, func_symbol_len(name), reloc_pc32, -4)
     emit_i32(cg, 0)
     store_rax(cg, r)
 }
@@ -2099,10 +2132,10 @@ fn emit_function(cg: &mut CodeGen, mod: &ir.IrModule, func_index: usize) {
     let name = ir.string_bytes(mod, func.name_start, func.name_len)
     let func_start: u64 = cg.text_len as u64
     let name_start = intern_func_name(cg, name)
-    push_symbol(cg, name_start, (name.len as u32) + 1, section_text, func_start, 0, 1)
+    push_symbol(cg, name_start, func_symbol_len(name), section_text, func_start, 0, 1)
     let symbol_index = cg.symbols_len - 1
 
-    let frame_size = assign_frame(cg, func)
+    let frame_size = assign_frame(cg, mod, func)
 
     // Prologue: push rbp; mov rbp, rsp.
     emit_byte(cg, 0x55)
@@ -2196,7 +2229,7 @@ fn emit_globals(cg: &mut CodeGen, mod: &ir.IrModule) {
                 let fname = ir.string_bytes(mod, target_func.name_start, target_func.name_len)
                 let name_start = intern_func_name(cg, fname)
                 append_data_zeroes(cg, 8)
-                reloc_data(cg, data_off + (j as u64) * 8, name_start, (fname.len as u32) + 1, reloc_addr64, 0)
+                reloc_data(cg, data_off + (j as u64) * 8, name_start, func_symbol_len(fname), reloc_addr64, 0)
                 j += 1 as usize
             }
             let name_start = intern_name(cg, gname)

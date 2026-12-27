@@ -178,10 +178,14 @@ fn find_symbol(image: &be_ferro_types.MergedImage, name: []u8, out: &mut be_ferr
     return { be_ferro_types.table_find_symbol(&symbols, name, out) }
 }
 
-fn write_executable_elf(image: &be_ferro_types.MergedImage, entry_symbol: []u8) -> Result[[]u8, u8] {
+// Builds the executable image into *out (a fresh region-held buffer) and
+// returns ok or the error code. The buffer travels through a caller-owned
+// out-param because a call-result aggregate binding must not be marshaled
+// back out by value (the port conventions' call-result rule).
+fn build_executable_elf_into(image: &be_ferro_types.MergedImage, entry_symbol: []u8, out: &mut []u8) -> u8 {
     mut entry = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
     if !find_symbol(image, entry_symbol, &mut entry) {
-        return Err(be_ferro_types.undefined_symbol_error())
+        return be_ferro_types.undefined_symbol_error()
     }
 
     let text = { be_ferro_types.image_text(image) }
@@ -203,7 +207,7 @@ fn write_executable_elf(image: &be_ferro_types.MergedImage, entry_symbol: []u8) 
     if emit_tls {
         mut init_tls = be_ferro_types.ResolvedSymbol{ .section = 0, .value = 0 }
         if !find_symbol(image, "wfr_std_init_tls", &mut init_tls) {
-            return Err(be_ferro_types.undefined_symbol_error())
+            return be_ferro_types.undefined_symbol_error()
         }
         stub = build_tls_start_stub(entry.value, init_tls.value, start_offset, image_base + ehdr_size, phdr_count as u16)
     } else {
@@ -331,19 +335,20 @@ fn write_executable_elf(image: &be_ferro_types.MergedImage, entry_symbol: []u8) 
         { copy_bytes(buf, tls_file_off as usize, tls) }
     }
 
-    return Ok(buf)
+    out.* = buf
+    return be_ferro_types.ok_error()
 }
 
 fn write_executable_elf_to_file(image: &be_ferro_types.MergedImage, entry_symbol: []u8, path: String) -> u8 {
-    let bytes = { write_executable_elf(image, entry_symbol) }
-    match bytes {
-        Ok(buf) => {
-            let result = { fs.write_file(path, buf) }
-            return match result {
-                Ok(_) => be_ferro_types.ok_error(),
-                Err(_) => be_ferro_types.write_failed_error(),
-            }
-        },
-        Err(code) => { return code },
+    mut bytes: []u8 = mem.raw_slice[u8](0, 0)
+    let code = { build_executable_elf_into(image, entry_symbol, &mut bytes) }
+    if code != be_ferro_types.ok_error() { return code }
+    let len = bytes.len as usize
+    if len == 0 { return be_ferro_types.write_failed_error() }
+    let address = unsafe { (&bytes[0]) as usize }
+    let result = { fs.write_file_bytes(path, address, len) }
+    return match result {
+        Ok(_) => be_ferro_types.ok_error(),
+        Err(_) => be_ferro_types.write_failed_error(),
     }
 }

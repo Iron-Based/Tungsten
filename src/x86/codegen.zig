@@ -7,6 +7,16 @@ const Allocator = std.mem.Allocator;
 
 pub const table_switch_symbol_prefix = "__wfr_switch_";
 
+/// Runtime-contract functions keep their exact serialized spelling as the
+/// object symbol (docs/wfr_abi.md §13); everything else gets the leading
+/// function underscore.
+pub fn objectSymbolName(gpa: Allocator, name: []const u8) ![]u8 {
+    if (std.mem.startsWith(u8, name, "wfr_std_")) {
+        return gpa.dupe(u8, name);
+    }
+    return std.fmt.allocPrint(gpa, "_{s}", .{name});
+}
+
 /// Selects which function and global definitions are emitted into an object.
 /// Unselected definitions remain available as undefined symbol references, so
 /// another object can provide them at link time. Each slice is indexed by the
@@ -160,7 +170,7 @@ pub const CodeGen = struct {
                     .fn_array => |funcs| {
                         for (funcs, 0..) |func_idx, j| {
                             const fname = self.module.strings.get(self.module.functions.items[func_idx].name);
-                            const symbol = try std.fmt.allocPrint(self.gpa, "_{s}", .{fname});
+                            const symbol = try objectSymbolName(self.gpa, fname);
                             defer self.gpa.free(symbol);
                             try self.obj_data.appendSlice(self.gpa, &[_]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
                             const entry_off = data_off + @as(u64, @intCast(j)) * 8;
@@ -191,7 +201,7 @@ pub const CodeGen = struct {
             if (self.selection) |selection| {
                 if (!selection.functions[function_idx]) {
                     const name = self.module.strings.get(func.name);
-                    const symbol = try std.fmt.allocPrint(self.gpa, "_{s}", .{name});
+                    const symbol = try objectSymbolName(self.gpa, name);
                     defer self.gpa.free(symbol);
                     try self.appendUndefinedSymbol(symbol);
                     continue;
@@ -253,7 +263,7 @@ pub const CodeGen = struct {
 
         const name = self.module.strings.get(func.name);
         self.current_func_name = name;
-        const fname = try std.fmt.allocPrint(self.gpa, "_{s}", .{name});
+        const fname = try objectSymbolName(self.gpa, name);
 
         const func_start = @as(u64, @intCast(self.obj_text.items.len));
         try self.obj_symbols.append(self.gpa, .{
@@ -279,11 +289,16 @@ pub const CodeGen = struct {
         }
 
         const raw_size: u32 = 32 + (value_slots + alloca_data_slots) * 8;
-        // On Windows x64, after `call _main` from the entry stub, RSP ≡ 0 mod 16
-        // at entry. After `push rbp`, RSP ≡ 8 mod 16 inside _main. For subsequent
-        // CALL instructions, RSP must be ≡ 0 mod 16 before each call, so
-        // frame_size must be ≡ 8 mod 16 (8 - frame_size ≡ 0 mod 16).
-        const frame_size: u32 = ((raw_size + 7) & ~@as(u32, 15)) + 8;
+        // Round to 16, then add 8 for _main only: the entry stub calls _main
+        // with RSP ≡ 0 mod 16, so after `push rbp` it is ≡ 8 and the frame
+        // must keep calls at ≡ 0. Every other function enters at RSP ≡ 8 mod
+        // 16 (the caller's push), `push rbp` makes it ≡ 0, and a
+        // multiple-of-16 frame keeps its calls aligned.
+        const is_main = std.mem.eql(u8, name, "main");
+        const frame_size: u32 = if (is_main)
+            ((raw_size + 15) & ~@as(u32, 15)) + 8
+        else
+            (raw_size + 15) & ~@as(u32, 15);
 
         var offset: i32 = 0;
         {
@@ -925,7 +940,7 @@ pub const CodeGen = struct {
                 const r = try self.valueOffsetOf(value_idx);
                 const target_func = &self.module.functions.items[ops[0]];
                 const target_name = self.module.strings.get(target_func.name);
-                const fname = try std.fmt.allocPrint(self.gpa, "_{s}", .{target_name});
+                const fname = try objectSymbolName(self.gpa, target_name);
                 defer self.gpa.free(fname);
                 // lea rax, [rel _{name}] (relocation)
                 try self.o8(0x48);
@@ -942,7 +957,7 @@ pub const CodeGen = struct {
             .call => {
                 const target_func = &self.module.functions.items[ops[0]];
                 const target_name = self.module.strings.get(target_func.name);
-                const fname = try std.fmt.allocPrint(self.gpa, "_{s}", .{target_name});
+                const fname = try objectSymbolName(self.gpa, target_name);
                 defer self.gpa.free(fname);
                 const arg_count: u32 = @intCast(ops.len - 1);
                 const extra_stack = try self.emitCallSetupObject(ops, arg_count);
@@ -2067,8 +2082,8 @@ test "object emission: Windows large frames probe stack pages downward" {
     // Each instruction is mov byte ptr [rsp + disp32], 0. The displacements
     // decrease from the old stack pointer toward the new one, ending at zero.
     const probes = [_]u8{
-        0xc6, 0x84, 0x24, 0x28, 0x10, 0x00, 0x00, 0x00,
-        0xc6, 0x84, 0x24, 0x28, 0x00, 0x00, 0x00, 0x00,
+        0xc6, 0x84, 0x24, 0x30, 0x10, 0x00, 0x00, 0x00,
+        0xc6, 0x84, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00,
         0xc6, 0x84, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00,
     };
     try std.testing.expect(std.mem.indexOf(u8, input.text, &probes) != null);

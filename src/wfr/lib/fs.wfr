@@ -54,6 +54,20 @@ fn write_file(path: String, data: []u8) -> Result[usize, FileError] {
     return Err(code_to_error(n))
 }
 
+// Write the raw range at `data` (length `len`) to path. Scalars marshal
+// safely where a call-result slice binding does not: the executable writers
+// hand the freshly returned image buffer over as (address, length) so the
+// bytes never travel through a reused aggregate slot (the port conventions'
+// call-result rule).
+fn write_file_bytes(path: String, data: usize, len: usize) -> Result[usize, FileError] {
+    let desc = mem.raw_slice[u8](data, len)
+    let n = wfr_std_file_write(path, desc)
+    if n >= 0 {
+        return Ok(n as usize)
+    }
+    return Err(code_to_error(n))
+}
+
 fn file_exists(path: String) -> bool {
     return wfr_std_file_exists(path) == 1
 }
