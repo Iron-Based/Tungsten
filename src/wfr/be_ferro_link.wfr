@@ -816,6 +816,8 @@ fn apply_relocations(
     // error rather than a silent `ret` stub. Symbols that only the runtime
     // archive references internally (e.g. compiler-rt helpers) keep a `ret`
     // stub.
+
+    // Temporary tracing: one classified import name on stderr.
     mut import_names = { be_ferro_types.new_name_list() }
     mut import_dlls = { list.new[u8]() }
     mut stub_total_size: u64 = 0

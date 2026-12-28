@@ -309,6 +309,10 @@ pub const Kernel32Imports = [_][]const u8{
     "GetProcessHeap",
     "HeapAlloc",
     "HeapFree",
+    "CreateProcessW",
+    "WaitForSingleObject",
+    "GetExitCodeProcess",
+    "SetHandleInformation",
 };
 
 /// The DLL that a Windows OS import resolves against.

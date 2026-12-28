@@ -1,0 +1,700 @@
+// The Tungsten-aware disassembler: the readable dump behind `wfc disasm`.
+// Walks a relocatable object's .text function by function, decoding the
+// x86-64 subset the emitter produces and annotating relocation sites, and
+// renders the exact text `ore disasm` prints — one line per instruction,
+// with the offset, raw bytes, mnemonic record, and relocation annotations.
+//
+// The decoder mirrors the seed's check_codegen decoder: prefixes, REX,
+// ModR/M/SIB, displacement, and immediate for the emitted subset; anything
+// else decodes as one `<undecodable>` line covering the rest of the
+// function.
+
+import be_ferro_reader
+import be_ferro_types
+import lib::list
+import lib::mem
+import lib::string_builder
+
+// The emitter's jump-table symbol prefix (x86 codegen's spelling).
+fn table_switch_prefix() -> String {
+    return "__wfr_switch_"
+}
+
+fn status_ok() -> u8 { return 0 }
+
+// One decoded instruction: the fields the mnemonic renderer needs, all flat
+// scalars.
+struct Decoded {
+    length: u8,
+    opcode: u8,
+    opcode2: u8,
+    has_rex: u8,
+    rex: u8,
+    has_modrm: u8,
+    modrm: u8,
+    has_sib: u8,
+    sib: u8,
+    disp_len: u8,
+    disp: i64,
+    imm_len: u8,
+    imm: u64,
+}
+
+fn no_decoded() -> Decoded {
+    return Decoded{
+        .length = 0,
+        .opcode = 0,
+        .opcode2 = 0,
+        .has_rex = 0,
+        .rex = 0,
+        .has_modrm = 0,
+        .modrm = 0,
+        .has_sib = 0,
+        .sib = 0,
+        .disp_len = 0,
+        .disp = 0,
+        .imm_len = 0,
+        .imm = 0,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The x86-64 decoder (the Tungsten-emitted subset)
+// ---------------------------------------------------------------------------
+
+// Decode the instruction at `text[cursor]`. Returns 1 and fills `out` on
+// success; 0 means the bytes do not decode (truncated or unknown). All
+// offsets below are relative to the cursor.
+fn decode(text: []u8, cursor: usize, out: &mut Decoded) -> u8 {
+    out.* = no_decoded()
+    let total = text.len as usize
+    if cursor >= total { return 0 }
+    mut i: usize = 0
+
+    // Legacy prefixes before an optional REX: repne/rep and operand size.
+    while cursor + i < total && (text[cursor + i] == 242 || text[cursor + i] == 243 || text[cursor + i] == 102) {
+        i += 1 as usize
+    }
+
+    mut rex: u8 = 64
+    mut has_rex: u8 = 0
+    if cursor + i < total && (text[cursor + i] & 240) == 64 {
+        rex = text[cursor + i]
+        has_rex = 1
+        i += 1 as usize
+        if cursor + i >= total { return 0 }
+    }
+
+    let opcode = text[cursor + i]
+    i += 1 as usize
+
+    mut opcode2: u8 = 0
+    if opcode == 15 {
+        if cursor + i >= total { return 0 }
+        opcode2 = text[cursor + i]
+        i += 1 as usize
+    }
+
+    mut modrm: u8 = 0
+    mut has_modrm: u8 = 0
+    mut sib: u8 = 0
+    mut has_sib: u8 = 0
+    mut disp_len: u8 = 0
+    mut disp: i64 = 0
+
+    if needs_modrm(opcode, opcode2) {
+        if cursor + i >= total { return 0 }
+        modrm = text[cursor + i]
+        i += 1 as usize
+        has_modrm = 1
+
+        let mod_val = modrm / 64
+        let rm = modrm % 8
+        if mod_val != 3 && rm == 4 {
+            if cursor + i >= total { return 0 }
+            sib = text[cursor + i]
+            i += 1 as usize
+            has_sib = 1
+            let size = disp_size(mod_val, (sib % 8) == 5)
+            if size == 4 {
+                if cursor + i + 4 > total { return 0 }
+                disp = read_i32(text, cursor + i)
+                i += 4 as usize
+                disp_len = 4
+            } else if size == 1 {
+                if cursor + i + 1 > total { return 0 }
+                disp = sign_extend8(text[cursor + i])
+                i += 1 as usize
+                disp_len = 1
+            }
+        } else {
+            let size = disp_size(mod_val, rm == 5)
+            if size == 4 {
+                if cursor + i + 4 > total { return 0 }
+                disp = read_i32(text, cursor + i)
+                i += 4 as usize
+                disp_len = 4
+            } else if size == 1 {
+                if cursor + i + 1 > total { return 0 }
+                disp = sign_extend8(text[cursor + i])
+                i += 1 as usize
+                disp_len = 1
+            }
+        }
+    }
+
+    mut imm_len: u8 = 0
+    mut imm: u64 = 0
+    if needs_imm(opcode, opcode2) {
+        let size = imm_size_of(opcode) as usize
+        if cursor + i + size > total { return 0 }
+        if size == 8 {
+            imm = read_u64(text, cursor + i)
+        } else if size == 4 {
+            imm = read_u32(text, cursor + i) as u64
+        } else {
+            imm = text[cursor + i] as u64
+        }
+        i += size
+        imm_len = size as u8
+    }
+
+    out.length = i as u8
+    out.opcode = opcode
+    out.opcode2 = opcode2
+    out.has_rex = has_rex
+    out.rex = rex
+    out.has_modrm = has_modrm
+    out.modrm = modrm
+    out.has_sib = has_sib
+    out.sib = sib
+    out.disp_len = disp_len
+    out.disp = disp
+    out.imm_len = imm_len
+    out.imm = imm
+    return 1
+}
+
+fn needs_modrm(opcode: u8, opcode2: u8) -> bool {
+    if opcode2 == 182 || opcode2 == 183 || opcode2 == 190 || opcode2 == 191 { return true }
+    if opcode2 == 16 || opcode2 == 17 || opcode2 == 42 || opcode2 == 44 || opcode2 == 45 { return true }
+    if opcode2 == 90 { return true }
+    if opcode2 == 110 || opcode2 == 126 { return true }
+    if opcode2 >= 64 && opcode2 <= 79 { return true }
+    if opcode2 >= 144 && opcode2 <= 159 { return true }
+    if opcode == 139 || opcode == 137 || opcode == 141 { return true }
+    if opcode == 3 || opcode == 41 || opcode == 43 || opcode == 35 || opcode == 11 || opcode == 49 || opcode == 51 { return true }
+    if opcode == 136 || opcode == 59 || opcode == 255 || opcode == 99 { return true }
+    if opcode == 129 || opcode == 247 || opcode == 131 || opcode == 133 { return true }
+    if opcode == 161 || opcode == 138 { return true }
+    return false
+}
+
+fn needs_imm(opcode: u8, opcode2: u8) -> bool {
+    if opcode == 15 && opcode2 >= 128 && opcode2 <= 143 { return true }
+    if opcode == 232 || opcode == 233 || opcode == 235 { return true }
+    if opcode == 116 || opcode == 129 || opcode == 131 { return true }
+    if opcode >= 184 && opcode <= 191 { return true }
+    return false
+}
+
+fn imm_size_of(opcode: u8) -> u8 {
+    if opcode >= 184 && opcode <= 191 { return 8 }
+    if opcode == 232 || opcode == 233 || opcode == 129 { return 4 }
+    if opcode == 235 || opcode == 116 || opcode == 131 { return 1 }
+    return 4
+}
+
+// Displacement sizing: mod 0 is 4 bytes except the rbp/r13 base, mod 1 one
+// byte, mod 2 four, mod 3 (register-direct) none.
+fn disp_size(mod_val: u8, rbp_base: bool) -> u8 {
+    if mod_val == 0 {
+        if rbp_base { return 4 }
+        return 0
+    }
+    if mod_val == 1 { return 1 }
+    if mod_val == 2 { return 4 }
+    return 0
+}
+
+fn read_u32(text: []u8, at: usize) -> u32 {
+    return (text[at] as u32) | ((text[at + 1] as u32) * 256) | ((text[at + 2] as u32) * 65536) | ((text[at + 3] as u32) * 16777216)
+}
+
+fn read_u64(text: []u8, at: usize) -> u64 {
+    mut value: u64 = 0
+    mut i: usize = 8
+    while i > 0 {
+        i -= 1 as usize
+        value = value * 256 + (text[at + i] as u64)
+    }
+    return value
+}
+
+fn read_i32(text: []u8, at: usize) -> i64 {
+    let raw = read_u32(text, at)
+    if raw >= 2147483648 {
+        return raw as i64 - 4294967296
+    }
+    return raw as i64
+}
+
+fn sign_extend8(b: u8) -> i64 {
+    if b >= 128 {
+        return b as i64 - 256
+    }
+    return b as i64
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+fn append_byte(out: &mut list.List[u8], value: u8) -> bool {
+    let result = { string_builder.append_byte(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_text(out: &mut list.List[u8], value: String) -> bool {
+    let result = { string_builder.append(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_i64(out: &mut list.List[u8], value: i64) -> bool {
+    let result = { string_builder.append_i64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+fn append_u64(out: &mut list.List[u8], value: u64) -> bool {
+    let result = { string_builder.append_u64(out, value) }
+    return match result { Ok(_) => true, Err(_) => false }
+}
+
+// Lowercase hexadecimal, unpadded — the seed's `{x}` formatting.
+fn append_hex_u64(out: &mut list.List[u8], value: u64) -> bool {
+    if value == 0 {
+        return append_byte(out, '0')
+    }
+    let digits = "0123456789abcdef"
+    mut reversed = list.new[u8]()
+    mut rest = value
+    while rest > 0 {
+        let digit = (rest % 16) as usize
+        if !append_byte(&mut reversed, digits[digit]) { return false }
+        rest = rest / 16
+    }
+    mut i = reversed.len
+    while i > 0 {
+        i -= 1 as usize
+        if !append_byte(out, list.read_at[u8](reversed.data, i)) { return false }
+    }
+    return true
+}
+
+fn append_hex_byte(out: &mut list.List[u8], value: u8) -> bool {
+    let digits = "0123456789abcdef"
+    if !append_byte(out, digits[(value / 16) as usize]) { return false }
+    return append_byte(out, digits[(value % 16) as usize])
+}
+
+// ---------------------------------------------------------------------------
+// Mnemonic text and annotations
+// ---------------------------------------------------------------------------
+
+// The mnemonic record: the raw encoding fields spelled out (the seed's
+// mnemonicText), with int3 as the one symbolic special case.
+fn append_mnemonic(out: &mut list.List[u8], d: &Decoded) -> bool {
+    if d.has_rex == 0 && d.opcode == 204 && d.opcode2 == 0 {
+        return append_text(out, "int3")
+    }
+    if d.has_rex != 0 {
+        if !append_hex_u64(out, d.rex as u64) { return false }
+        if !append_byte(out, ' ') { return false }
+    }
+    if !append_hex_u64(out, d.opcode as u64) { return false }
+    if d.opcode2 != 0 {
+        if !append_byte(out, ' ') { return false }
+        if !append_hex_u64(out, d.opcode2 as u64) { return false }
+    }
+    if d.has_modrm != 0 {
+        if !append_byte(out, ' ') { return false }
+        if !append_hex_u64(out, d.modrm as u64) { return false }
+    }
+    if d.has_sib != 0 {
+        if !append_byte(out, ' ') { return false }
+        if !append_hex_u64(out, d.sib as u64) { return false }
+    }
+    if d.disp_len > 0 {
+        if !append_text(out, " disp") { return false }
+        if !append_u64(out, d.disp_len as u64) { return false }
+        if !append_byte(out, '=') { return false }
+        if !append_i64(out, d.disp) { return false }
+    }
+    if d.imm_len > 0 {
+        if !append_text(out, " imm") { return false }
+        if !append_u64(out, d.imm_len as u64) { return false }
+        if !append_byte(out, '=') { return false }
+        if !append_hex_u64(out, d.imm) { return false }
+    }
+    return true
+}
+
+fn reloc_kind_name(kind: u8) -> String {
+    if kind == be_ferro_types.addr64_reloc() { return "ADDR64" }
+    if kind == be_ferro_types.abs32_reloc() { return "ABS32" }
+    if kind == be_ferro_types.secrel32_reloc() { return "SECREL32" }
+    if kind == be_ferro_types.tpoff32_reloc() { return "TPOFF32" }
+    return "PC32"
+}
+
+fn has_annotation(obj: &be_ferro_types.Object, relocs: &list.List[be_ferro_types.Relocation], start: usize, length: usize) -> bool {
+    let text_end = start + length
+    mut index: usize = 0
+    while index < relocs.len {
+        let rel = list.read_at[be_ferro_types.Relocation](relocs.data, index)
+        if rel.section_idx != 1 { index += 1 as usize; continue }
+        let at = rel.offset as usize
+        if at >= start && at < text_end { return true }
+        index += 1 as usize
+    }
+    return false
+}
+
+// The .text relocation sites inside one instruction, joined with ", " —
+// each spelled `kind symbol +addend` with the addend signed (the seed
+// renders a negative addend as `+-4`).
+fn append_annotation(out: &mut list.List[u8], obj: &be_ferro_types.Object, relocs: &list.List[be_ferro_types.Relocation], start: usize, length: usize) -> bool {
+    let text_end = start + length
+    mut first = true
+    mut index: usize = 0
+    while index < relocs.len {
+        let rel = list.read_at[be_ferro_types.Relocation](relocs.data, index)
+        if rel.section_idx != 1 { index += 1 as usize; continue }
+        let at = rel.offset as usize
+        if at >= start && at < text_end {
+            if !first {
+                if !append_text(out, ", ") { return false }
+            }
+            first = false
+            if !append_text(out, reloc_kind_name(rel.kind)) { return false }
+            if !append_byte(out, ' ') { return false }
+            if !append_text(out, be_ferro_types.relocation_symbol(obj, &rel)) { return false }
+            if !append_text(out, " +") { return false }
+            if !append_i64(out, rel.addend) { return false }
+        }
+        index += 1 as usize
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Symbols and the .text walk
+// ---------------------------------------------------------------------------
+
+// A .text symbol: name bytes, offset and size within the section.
+struct FuncSym {
+    name_data: usize,
+    name_len: usize,
+    offset: u64,
+    size: u64,
+}
+
+fn starts_with_prefix(name: []u8, prefix: String) -> bool {
+    if name.len as usize < prefix.len as usize { return false }
+    let take = prefix.len as usize
+    return string_eq(name[0..take], prefix)
+}
+
+// Stable insertion sort by offset (the seed sorts by offset; corpus objects
+// never tie, and stability keeps any tie in symbol order).
+fn sort_by_offset(items: &mut list.List[FuncSym]) {
+    if items.len < 2 { return }
+    mut i: usize = 1
+    while i < items.len {
+        mut j = i
+        while j > 0 {
+            let a = list.read_at[FuncSym](items.data, j - 1)
+            let b = list.read_at[FuncSym](items.data, j)
+            if a.offset > b.offset {
+                list.write_at[FuncSym](items.data, j - 1, b)
+                list.write_at[FuncSym](items.data, j, a)
+                j -= 1 as usize
+            } else {
+                break
+            }
+        }
+        i += 1 as usize
+    }
+}
+
+// The symbol covering `pc`, if any (binary search over the sorted list);
+// 4294967295 when none does.
+fn find_func_at(funcs: &list.List[FuncSym], pc: u64) -> usize {
+    mut lo: usize = 0
+    mut hi = funcs.len
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let f = list.read_at[FuncSym](funcs.data, mid)
+        if pc < f.offset {
+            hi = mid
+        } else if pc >= f.offset + f.size {
+            lo = mid + 1 as usize
+        } else {
+            return mid
+        }
+    }
+    return 4294967295
+}
+
+fn no_symbol() -> usize { return 4294967295 }
+
+// Collect the .text symbols into functions and jump tables, sorted by offset.
+fn collect_symbols(obj: &be_ferro_types.Object, funcs: &mut list.List[FuncSym], tables: &mut list.List[FuncSym]) {
+    let symbols = { be_ferro_types.symbols_of(&obj.*) }
+    mut index: usize = 0
+    while index < symbols.len {
+        let sym = list.read_at[be_ferro_types.Symbol](symbols.data, index)
+        if sym.has_section == 0 { index += 1 as usize; continue }
+        if !string_eq(be_ferro_types.symbol_section_name(obj, &sym), ".text") { index += 1 as usize; continue }
+        if sym.name_len == 0 { index += 1 as usize; continue }
+        let name = { be_ferro_types.symbol_name(obj, &sym) }
+        if name.len as usize == 0 { index += 1 as usize; continue }
+        if name[0] == 46 { index += 1 as usize; continue }
+        let entry = FuncSym{
+            .name_data = unsafe { (&name[0]) as usize },
+            .name_len = name.len as usize,
+            .offset = sym.value,
+            .size = sym.size,
+        }
+        if starts_with_prefix(name, table_switch_prefix()) {
+            let src = unsafe { (&entry) as usize }
+            { let _ = list.append_raw[FuncSym](tables, src) }
+        } else {
+            let src = unsafe { (&entry) as usize }
+            { let _ = list.append_raw[FuncSym](funcs, src) }
+        }
+        index += 1 as usize
+    }
+    { sort_by_offset(funcs) }
+    { sort_by_offset(tables) }
+}
+
+// ---------------------------------------------------------------------------
+// The disassembly text
+// ---------------------------------------------------------------------------
+
+// Disassemble the relocatable object at `path` into the exact text
+// `ore disasm` prints. Returns the reader's status code; a missing .text
+// section reports object_read_failed, and an empty .text renders no text at
+// all (the caller reports "no functions found").
+fn disassemble(path: String, out: &mut list.List[u8]) -> u8 {
+    mut obj = be_ferro_types.new_object(be_ferro_types.elf64_format(), 0, 0)
+    let status = { be_ferro_reader.read_object(path, &mut obj) }
+    if status != be_ferro_types.ok_error() { return status }
+    let text_index = { be_ferro_types.find_section(&obj, ".text") }
+    if text_index < 0 { return be_ferro_types.object_read_failed_error() }
+    let section = { be_ferro_types.section_at(&obj, text_index as usize) }
+    let text = { be_ferro_types.section_content(&section) }
+
+    mut funcs = list.new[FuncSym]()
+    mut tables = list.new[FuncSym]()
+    { collect_symbols(&obj, &mut funcs, &mut tables) }
+
+    let relocs = { be_ferro_types.relocations_of(&obj) }
+
+    let total = text.len as usize
+    mut pc: usize = 0
+    while pc < total {
+        let func_index = { find_func_at(&funcs, pc as u64) }
+        if func_index == no_symbol() {
+            let table_index = { find_func_at(&tables, pc as u64) }
+            if table_index != no_symbol() {
+                let table = list.read_at[FuncSym](tables.data, table_index)
+                if table.offset == pc as u64 {
+                    let size = table.size as usize
+                    if !append_func_header(out, table.name_data, table.name_len, size) {
+                        return be_ferro_types.object_read_failed_error()
+                    }
+                    if !append_table_line(out, text, pc, size) {
+                        return be_ferro_types.object_read_failed_error()
+                    }
+                    pc += size
+                    continue
+                }
+            }
+        }
+        // The covering function's fields (or the no-function gap to the end
+        // of the section), bound before use per the call-result rule.
+        let in_funcs = func_index != no_symbol()
+        mut func_offset: usize = pc
+        mut func_size: usize = 0
+        mut name_data: usize = 0
+        mut name_len: usize = 0
+        if in_funcs {
+            let f = list.read_at[FuncSym](funcs.data, func_index)
+            func_offset = f.offset as usize
+            func_size = f.size as usize
+            name_data = f.name_data
+            name_len = f.name_len
+        }
+        // The function ends at its symbol's end, capped to the section; a
+        // gap runs to the section's end.
+        let raw_end = func_offset + func_size
+        let capped = if raw_end < total { raw_end } else { total }
+        let func_end = if in_funcs { capped } else { total }
+        if !append_func_header(out, name_data, name_len, func_end - func_offset) {
+            return be_ferro_types.object_read_failed_error()
+        }
+
+        mut cur = pc
+        while cur < func_end {
+            mut d = no_decoded()
+            let ok = { decode(text, cur, &mut d) }
+            if ok == 0 {
+                if !append_undecodable_line(out, text, cur, func_end) {
+                    return be_ferro_types.object_read_failed_error()
+                }
+                cur = func_end
+                break
+            }
+            let inst_len = d.length as usize
+            if !append_instruction_line(out, &obj, &relocs, text, cur, inst_len, &d) {
+                return be_ferro_types.object_read_failed_error()
+            }
+            cur += inst_len
+        }
+        pc = cur
+    }
+    return status_ok()
+}
+
+// "<name> (+<size> bytes):\n"
+fn append_func_header(out: &mut list.List[u8], name_data: usize, name_len: usize, size: usize) -> bool {
+    if name_len != 0 {
+        if !append_text(out, mem.raw_slice[u8](name_data, name_len)) { return false }
+    }
+    if !append_text(out, " (+") { return false }
+    if !append_u64(out, size as u64) { return false }
+    if !append_text(out, " bytes):\n") { return false }
+    return true
+}
+
+// The jump-table line: the raw bytes plus the one-line data spelling.
+fn append_table_line(out: &mut list.List[u8], text: []u8, offset: usize, size: usize) -> bool {
+    if !append_line_prefix(out, offset as u64, text, offset, size) { return false }
+    if !append_text(out, "  table_switch[") { return false }
+    if !append_u64(out, (size / 4) as u64) { return false }
+    if !append_text(out, "] (signed rel32)\n") { return false }
+    return true
+}
+
+fn append_undecodable_line(out: &mut list.List[u8], text: []u8, offset: usize, end: usize) -> bool {
+    if !append_line_prefix(out, offset as u64, text, offset, end - offset) { return false }
+    if !append_text(out, "  <undecodable>\n") { return false }
+    return true
+}
+
+fn append_instruction_line(out: &mut list.List[u8], obj: &be_ferro_types.Object, relocs: &list.List[be_ferro_types.Relocation], text: []u8, offset: usize, length: usize, d: &Decoded) -> bool {
+    if !append_line_prefix(out, offset as u64, text, offset, length) { return false }
+    if !append_text(out, "  ") { return false }
+    if !append_mnemonic(out, d) { return false }
+    if has_annotation(obj, relocs, offset, length) {
+        if !append_text(out, "   ; ") { return false }
+        if !append_annotation(out, obj, relocs, offset, length) { return false }
+    }
+    if !append_byte(out, '\n') { return false }
+    return true
+}
+
+// "  <hex offset> <hex bytes>" — up to 16 bytes, two lowercase digits each.
+fn append_line_prefix(out: &mut list.List[u8], offset: u64, text: []u8, from: usize, length: usize) -> bool {
+    if !append_text(out, "  ") { return false }
+    if !append_hex_u64(out, offset) { return false }
+    if !append_byte(out, ' ') { return false }
+    let sixteen: usize = 16
+    let cap = if length < sixteen { length } else { sixteen }
+    mut i: usize = 0
+    while i < cap {
+        if !append_hex_byte(out, text[from + i]) { return false }
+        i += 1 as usize
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+// push rbp (55); mov rbp, rsp (48 89 e5); mov [rbp-8], rax (48 89 45 f8).
+fn prologue_bytes(out: &mut list.List[u8]) {
+    { let _ = append_byte(out, 85) }
+    { let _ = append_byte(out, 72) }
+    { let _ = append_byte(out, 137) }
+    { let _ = append_byte(out, 229) }
+    { let _ = append_byte(out, 72) }
+    { let _ = append_byte(out, 137) }
+    { let _ = append_byte(out, 69) }
+    { let _ = append_byte(out, 248) }
+}
+
+test "the decoder reads the emitted subset and rejects garbage" {
+    region work {
+        mut bytes = list.new[u8]()
+        { prologue_bytes(&mut bytes) }
+        let text = { string_builder.bytes(&bytes) }
+        mut d = no_decoded()
+        { assert(decode(text, 0, &mut d) == 1) }
+        assert(d.length == 1)
+        assert(d.opcode == 85)
+        assert(d.has_modrm == 0)
+        { assert(decode(text, 1, &mut d) == 1) }
+        assert(d.length == 3)
+        assert(d.has_rex == 1 && d.rex == 72)
+        assert(d.modrm == 229)
+        { assert(decode(text, 4, &mut d) == 1) }
+        assert(d.length == 4)
+        assert(d.disp_len == 1 && d.disp == -8)
+
+        // A lone REX prefix with no opcode is truncated.
+        mut rex_only = list.new[u8]()
+        { let _ = append_byte(&mut rex_only, 72) }
+        let rex_text = { string_builder.bytes(&rex_only) }
+        { assert(decode(rex_text, 0, &mut d) == 0) }
+    }
+}
+
+test "mnemonic text matches the seed's raw-encoding spelling" {
+    region work {
+        mut bytes = list.new[u8]()
+        { prologue_bytes(&mut bytes) }
+        let text = { string_builder.bytes(&bytes) }
+        mut d = no_decoded()
+        { let _ = decode(text, 4, &mut d) }
+        mut out = list.new[u8]()
+        { assert(append_mnemonic(&mut out, &d)) }
+        assert(string_eq(mem.raw_slice[u8](out.data, out.len), "48 89 45 disp1=-8"))
+
+        // int3 decodes symbolically.
+        mut trap = list.new[u8]()
+        { let _ = append_byte(&mut trap, 204) }
+        let trap_text = { string_builder.bytes(&trap) }
+        { let _ = decode(trap_text, 0, &mut d) }
+        { let _ = string_builder.clear(&mut out) }
+        { assert(append_mnemonic(&mut out, &d)) }
+        assert(string_eq(mem.raw_slice[u8](out.data, out.len), "int3"))
+    }
+}
+
+test "hex formatting is lowercase, unpadded, and byte cells are two digits" {
+    region work {
+        mut out = list.new[u8]()
+        { assert(append_hex_u64(&mut out, 0)) }
+        assert(string_eq(mem.raw_slice[u8](out.data, out.len), "0"))
+        { let _ = string_builder.clear(&mut out) }
+        { assert(append_hex_u64(&mut out, 3735928559)) }
+        assert(string_eq(mem.raw_slice[u8](out.data, out.len), "deadbeef"))
+        { let _ = string_builder.clear(&mut out) }
+        { assert(append_hex_byte(&mut out, 11)) }
+        assert(string_eq(mem.raw_slice[u8](out.data, out.len), "0b"))
+    }
+}

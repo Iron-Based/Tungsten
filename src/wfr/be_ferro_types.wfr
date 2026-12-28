@@ -419,6 +419,10 @@ fn is_kernel32_name(name: []u8) -> bool {
     if string_eq(name, "GetProcessHeap") { return true }
     if string_eq(name, "HeapAlloc") { return true }
     if string_eq(name, "HeapFree") { return true }
+    if string_eq(name, "CreateProcessW") { return true }
+    if string_eq(name, "WaitForSingleObject") { return true }
+    if string_eq(name, "GetExitCodeProcess") { return true }
+    if string_eq(name, "SetHandleInformation") { return true }
     return false
 }
 
