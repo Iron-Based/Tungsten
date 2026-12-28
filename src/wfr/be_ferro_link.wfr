@@ -789,8 +789,8 @@ fn apply_relocations(
         if !(windows && tls_index) {
             let needed = { symbol_needs_stub(program, runtime, resolved, rel_name) }
             if needed {
-                { be_ferro_types.table_append_name(&mut undef_names, rel_name) }
-                { be_ferro_types.table_append_name(&mut prog_undef_names, rel_name) }
+                { be_ferro_types.table_add_name(&mut undef_names, rel_name) }
+                { be_ferro_types.table_add_name(&mut prog_undef_names, rel_name) }
             }
         }
         i += 1 as usize
@@ -804,7 +804,7 @@ fn apply_relocations(
         if !(windows && tls_index) {
             let needed = { symbol_needs_stub(program, runtime, resolved, rel_name) }
             if needed {
-                { be_ferro_types.table_append_name(&mut undef_names, rel_name) }
+                { be_ferro_types.table_add_name(&mut undef_names, rel_name) }
             }
         }
         i += 1 as usize
@@ -817,7 +817,6 @@ fn apply_relocations(
     // archive references internally (e.g. compiler-rt helpers) keep a `ret`
     // stub.
 
-    // Temporary tracing: one classified import name on stderr.
     mut import_names = { be_ferro_types.new_name_list() }
     mut import_dlls = { list.new[u8]() }
     mut stub_total_size: u64 = 0
@@ -827,7 +826,7 @@ fn apply_relocations(
         let name = { be_ferro_types.table_simple_name(&undef_names, u) }
         let dll = { be_ferro_types.os_import_dll(name, target) }
         if dll != be_ferro_types.no_import() {
-            { be_ferro_types.table_append_name(&mut import_names, name) }
+            { be_ferro_types.table_add_name(&mut import_names, name) }
             { let _ = list.append[u8](&mut import_dlls, dll) }
             stub_total_size = stub_total_size + 6
         } else {
