@@ -563,7 +563,8 @@ test "disasm rejects an empty path and reports reader errors" {
         mut failed: i32 = -1
         { failed = wfr_abi_host_disasm(&path[0], path.len as usize, &mut out_buf[0], 0 as usize, &mut size, record_b, 1 as usize, &mut count) }
         assert(failed == status_invalid_argument())
-        assert(count == 2)
+        // The count is per call: every entry resets it before reporting.
+        assert(count == 1)
     }
 }
 

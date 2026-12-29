@@ -224,9 +224,10 @@ fn run_case(out: &mut list.List[u8], case_id: []u8, gui: bool, program_paths: &l
         return put_text(out, "\n")
     }
 
-    mut produced: Result[[]u8, u8] = Err(be_ferro_types.undefined_symbol_error())
+    mut code: u8 = be_ferro_types.ok_error()
+    mut buffer: []u8 = mem.raw_slice[u8](0, 0)
     if gui {
-        produced = be_ferro_pe.write_executable_pe(&image, "_main", true)
+        code = be_ferro_pe.build_executable_pe_into(&image, "_main", true, &mut buffer)
     } else {
         if program_paths.len == 0 { return false }
         let first = { list.get[BytesRef](program_paths, 0) }
@@ -236,27 +237,23 @@ fn run_case(out: &mut list.List[u8], case_id: []u8, gui: bool, program_paths: &l
         if match read { Ok(_) => false, Err(_) => true } { return false }
         let is_elf = probe.len >= 4 && probe[0] == 127 && probe[1] == 'E' && probe[2] == 'L' && probe[3] == 'F'
         if is_elf {
-            produced = be_ferro_elf.write_executable_elf(&image, "_main")
+            code = be_ferro_elf.build_executable_elf_into(&image, "_main", &mut buffer)
         } else {
-            produced = be_ferro_pe.write_executable_pe(&image, "_main", false)
+            code = be_ferro_pe.build_executable_pe_into(&image, "_main", false, &mut buffer)
         }
     }
 
-    match produced {
-        Ok(buf) => {
-            let n: usize = buf.len as usize
-            if !put_text(out, "status ok\nbytes ") { return false }
-            if !put_u64(out, n as u64) { return false }
-            if !put_text(out, "\n") { return false }
-            if !put_hex(out, buf) { return false }
-            return put_text(out, "\n")
-        },
-        Err(code) => {
-            if !put_text(out, "status ") { return false }
-            if !put_text(out, be_ferro_types.error_name(code)) { return false }
-            return put_text(out, "\n")
-        },
+    if code == be_ferro_types.ok_error() {
+        let n: usize = buffer.len as usize
+        if !put_text(out, "status ok\nbytes ") { return false }
+        if !put_u64(out, n as u64) { return false }
+        if !put_text(out, "\n") { return false }
+        if !put_hex(out, buffer) { return false }
+        return put_text(out, "\n")
     }
+    if !put_text(out, "status ") { return false }
+    if !put_text(out, be_ferro_types.error_name(code)) { return false }
+    return put_text(out, "\n")
 }
 
 fn run_manifest(manifest_path: String, out: &mut list.List[u8]) -> bool {

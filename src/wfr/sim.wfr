@@ -1549,9 +1549,11 @@ fn round_through_f16(value: f64) -> i64 {
 }
 
 // Round an f64 through f32 precision and widen back, returning f64 bits.
+// The narrowing stays inline: an f32-typed local would live in an 8-byte slot,
+// and the slot-load bitcast (i64 -> f32) is an illegal mixed-width bitcast the
+// verifier rejects.
 fn round_through_f32(value: f64) -> i64 {
-    let narrowed: f32 = value as f32
-    let bits: u32 = unsafe { narrowed as u32 }
+    let bits: u32 = unsafe { (value as f32) as u32 }
     let widened = f32_to_f64(bits)
     return unsafe { widened as i64 }
 }
