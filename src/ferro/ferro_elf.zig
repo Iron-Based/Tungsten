@@ -73,8 +73,14 @@ const PfW: u32 = 0x2;
 const PfX: u32 = 0x1;
 
 /// The Linux user-space entry point is `_start`, which Ferro synthesizes to
-/// call `_main` (the symbol Tungsten names as program entry). `_start` runs:
+/// call `_main` (the symbol Tungsten names as program entry). Deeply recursive
+/// Wolframite programs (the resolver, semantic checks) outrun the default
+/// 8 MiB process stack, so `_start` first maps a large scratch stack and
+/// switches to it; when the mapping fails it falls back to the kernel-provided
+/// stack. `_start` runs:
 ///
+///     mmap(0, 256 MiB, PROT_READ|WRITE, MAP_PRIVATE|ANONYMOUS, -1, 0)
+///     if ok: rsp = base + size - 256 (16-aligned)
 ///     call _main          ; rel32 relocation against _main's merged address
 ///     mov edi, eax        ; exit code = _main's return value
 ///     mov eax, 60         ; sys_exit
@@ -82,27 +88,111 @@ const PfX: u32 = 0x1;
 ///
 /// The `call _main` displacement is computed at write time against the stub's
 /// own address, so no external shim assembly is needed.
+pub const linux_stack_mib: u64 = 256;
+
+/// Byte size of the synthesized `_start` stub (mirrors buildLinuxStartStub).
+pub fn linuxEntryStubSize(has_tls: bool) u64 {
+    return if (has_tls) 98 else 78;
+}
+
 pub fn buildLinuxStartStub(gpa: Allocator, main_addr: u64, stub_addr: u64) ![]u8 {
-    // call _main (E8 disp32) + mov edi,eax + mov eax,60 + syscall = 14 bytes.
-    var stub = try gpa.alloc(u8, 14);
-    stub[0] = 0xe8; // E8 = call rel32
-    const disp: i64 = @as(i64, @bitCast(main_addr)) - @as(i64, @bitCast(stub_addr)) - 5;
-    const disp_bytes = std.mem.asBytes(&disp);
-    for (0..4) |i| stub[1 + i] = disp_bytes[i];
-    stub[5] = 0x89; // mov edi, eax
-    stub[6] = 0xc7;
-    stub[7] = 0xb8; // mov eax, 60
-    stub[8] = 0x3c;
-    stub[9] = 0x00;
+    var stub = try gpa.alloc(u8, 78);
+    // mov rax, 9 (mmap)
+    stub[0] = 0x48;
+    stub[1] = 0xc7;
+    stub[2] = 0xc0;
+    stub[3] = 0x09;
+    stub[4] = 0x00;
+    stub[5] = 0x00;
+    stub[6] = 0x00;
+    // mov rdi, 0 (addr: kernel picks)
+    stub[7] = 0x48;
+    stub[8] = 0xc7;
+    stub[9] = 0xc7;
     stub[10] = 0x00;
     stub[11] = 0x00;
-    stub[12] = 0x0f; // syscall
-    stub[13] = 0x05;
+    stub[12] = 0x00;
+    stub[13] = 0x00;
+    // movabs rsi, 256 MiB (length)
+    stub[14] = 0x48;
+    stub[15] = 0xbe;
+    const len_bytes = std.mem.asBytes(&linux_stack_mib_bytes);
+    for (0..8) |i| stub[16 + i] = len_bytes[i];
+    // mov edx, 3 (PROT_READ | PROT_WRITE)
+    stub[24] = 0xba;
+    stub[25] = 0x03;
+    stub[26] = 0x00;
+    stub[27] = 0x00;
+    stub[28] = 0x00;
+    // mov r10, 0x22 (MAP_PRIVATE | MAP_ANONYMOUS)
+    stub[29] = 0x49;
+    stub[30] = 0xc7;
+    stub[31] = 0xc2;
+    stub[32] = 0x22;
+    stub[33] = 0x00;
+    stub[34] = 0x00;
+    stub[35] = 0x00;
+    // mov r8, -1 (fd)
+    stub[36] = 0x49;
+    stub[37] = 0xc7;
+    stub[38] = 0xc0;
+    stub[39] = 0xff;
+    stub[40] = 0xff;
+    stub[41] = 0xff;
+    stub[42] = 0xff;
+    // xor r9, r9 (offset)
+    stub[43] = 0x4d;
+    stub[44] = 0x31;
+    stub[45] = 0xc9;
+    // syscall
+    stub[46] = 0x0f;
+    stub[47] = 0x05;
+    // cmp rax, 0xfffff000 (mmap error range)
+    stub[48] = 0x48;
+    stub[49] = 0x3d;
+    stub[50] = 0x00;
+    stub[51] = 0xf0;
+    stub[52] = 0xff;
+    stub[53] = 0xff;
+    // jae +8: on failure keep the kernel-provided stack
+    stub[54] = 0x73;
+    stub[55] = 0x08;
+    // lea rsp, [rax + 0x0fffff00] — top of the new stack, 16-aligned
+    stub[56] = 0x48;
+    stub[57] = 0x8d;
+    stub[58] = 0xa0;
+    stub[59] = 0x00;
+    stub[60] = 0xff;
+    stub[61] = 0xff;
+    stub[62] = 0x0f;
+    stub[63] = 0x90; // nop
+    // call _main (E8 disp32)
+    stub[64] = 0xe8;
+    const disp: i64 = @as(i64, @bitCast(main_addr)) - @as(i64, @bitCast(stub_addr + 64)) - 5;
+    const disp_bytes = std.mem.asBytes(&disp);
+    for (0..4) |i| stub[65 + i] = disp_bytes[i];
+    stub[69] = 0x89; // mov edi, eax
+    stub[70] = 0xc7;
+    stub[71] = 0xb8; // mov eax, 60
+    stub[72] = 0x3c;
+    stub[73] = 0x00;
+    stub[74] = 0x00;
+    stub[75] = 0x00;
+    stub[76] = 0x0f; // syscall
+    stub[77] = 0x05;
     return stub;
 }
 
+const linux_stack_mib_bytes: [8]u8 = blk: {
+    var bytes: [8]u8 = undefined;
+    const value: u64 = linux_stack_mib * 1024 * 1024;
+    for (0..8) |i| bytes[i] = @truncate(value >> @intCast(8 * i));
+    break :blk bytes;
+};
+
 /// TLS-aware `_start`: initialize the thread pointer from this executable's
-/// program headers before any runtime or program code can access TLS.
+/// program headers (on the kernel-provided stack), then map and switch to the
+/// large scratch stack before calling `_main`.
 fn buildLinuxTlsStartStub(
     gpa: Allocator,
     main_addr: u64,
@@ -111,40 +201,103 @@ fn buildLinuxTlsStartStub(
     phdr_vaddr: u64,
     phdr_count: u16,
 ) ![]u8 {
-    // movabs rdi, phdr_vaddr; mov esi, phdr_count; call init; call main; exit.
-    var stub = try gpa.alloc(u8, 34);
+    var stub = try gpa.alloc(u8, 98);
+    // movabs rdi, phdr_vaddr
     stub[0] = 0x48;
     stub[1] = 0xbf;
     const phdr_bytes = std.mem.asBytes(&phdr_vaddr);
     for (0..8) |i| stub[2 + i] = phdr_bytes[i];
+    // mov esi, phdr_count
     stub[10] = 0xbe;
     const count_bytes = std.mem.asBytes(&phdr_count);
     stub[11] = count_bytes[0];
     stub[12] = count_bytes[1];
     stub[13] = 0;
     stub[14] = 0;
-
+    // call init_tls (on the kernel-provided stack)
     stub[15] = 0xe8;
     const init_disp: i64 = @as(i64, @bitCast(init_tls_addr)) - @as(i64, @bitCast(stub_addr + 15)) - 5;
     const init_disp_i32: i32 = @intCast(init_disp);
     const init_disp_bytes = std.mem.asBytes(&init_disp_i32);
     for (0..4) |i| stub[16 + i] = init_disp_bytes[i];
 
-    stub[20] = 0xe8;
-    const main_disp: i64 = @as(i64, @bitCast(main_addr)) - @as(i64, @bitCast(stub_addr + 20)) - 5;
+    // mmap(0, 256 MiB, RW, PRIVATE|ANONYMOUS, -1, 0)
+    stub[20] = 0x48;
+    stub[21] = 0xc7;
+    stub[22] = 0xc0;
+    stub[23] = 0x09;
+    stub[24] = 0x00;
+    stub[25] = 0x00;
+    stub[26] = 0x00;
+    stub[27] = 0x48;
+    stub[28] = 0xc7;
+    stub[29] = 0xc7;
+    stub[30] = 0x00;
+    stub[31] = 0x00;
+    stub[32] = 0x00;
+    stub[33] = 0x00;
+    stub[34] = 0x48;
+    stub[35] = 0xbe;
+    const len_bytes = std.mem.asBytes(&linux_stack_mib_bytes);
+    for (0..8) |i| stub[36 + i] = len_bytes[i];
+    stub[44] = 0xba;
+    stub[45] = 0x03;
+    stub[46] = 0x00;
+    stub[47] = 0x00;
+    stub[48] = 0x00;
+    stub[49] = 0x49;
+    stub[50] = 0xc7;
+    stub[51] = 0xc2;
+    stub[52] = 0x22;
+    stub[53] = 0x00;
+    stub[54] = 0x00;
+    stub[55] = 0x00;
+    stub[56] = 0x49;
+    stub[57] = 0xc7;
+    stub[58] = 0xc0;
+    stub[59] = 0xff;
+    stub[60] = 0xff;
+    stub[61] = 0xff;
+    stub[62] = 0xff;
+    stub[63] = 0x4d;
+    stub[64] = 0x31;
+    stub[65] = 0xc9;
+    stub[66] = 0x0f;
+    stub[67] = 0x05;
+    // cmp rax, 0xfffff000
+    stub[68] = 0x48;
+    stub[69] = 0x3d;
+    stub[70] = 0x00;
+    stub[71] = 0xf0;
+    stub[72] = 0xff;
+    stub[73] = 0xff;
+    // jae +8: on failure keep the kernel-provided stack
+    stub[74] = 0x73;
+    stub[75] = 0x08;
+    // lea rsp, [rax + 0x0fffff00]
+    stub[76] = 0x48;
+    stub[77] = 0x8d;
+    stub[78] = 0xa0;
+    stub[79] = 0x00;
+    stub[80] = 0xff;
+    stub[81] = 0xff;
+    stub[82] = 0x0f;
+    stub[83] = 0x90; // nop
+    // call _main
+    stub[84] = 0xe8;
+    const main_disp: i64 = @as(i64, @bitCast(main_addr)) - @as(i64, @bitCast(stub_addr + 84)) - 5;
     const main_disp_i32: i32 = @intCast(main_disp);
     const main_disp_bytes = std.mem.asBytes(&main_disp_i32);
-    for (0..4) |i| stub[21 + i] = main_disp_bytes[i];
-
-    stub[25] = 0x89;
-    stub[26] = 0xc7;
-    stub[27] = 0xb8;
-    stub[28] = 0x3c;
-    stub[29] = 0;
-    stub[30] = 0;
-    stub[31] = 0;
-    stub[32] = 0x0f;
-    stub[33] = 0x05;
+    for (0..4) |i| stub[85 + i] = main_disp_bytes[i];
+    stub[89] = 0x89;
+    stub[90] = 0xc7;
+    stub[91] = 0xb8;
+    stub[92] = 0x3c;
+    stub[93] = 0;
+    stub[94] = 0;
+    stub[95] = 0;
+    stub[96] = 0x0f;
+    stub[97] = 0x05;
     return stub;
 }
 
@@ -421,9 +574,10 @@ test "ELF writer emits PT_TLS and initializes TLS before main" {
     try testing.expectEqual(@as(u64, 16), readU64(tls_ph, 40));
     try testing.expectEqual(@as(u64, 8), readU64(tls_ph, 48));
 
-    const stub = buf[64 + 4 * 56 + text.len ..][0..34];
+    const stub = buf[64 + 4 * 56 + text.len ..][0..98];
     try testing.expectEqualSlices(u8, &.{ 0x48, 0xbf, 0x40, 0x00, 0x40, 0x00, 0, 0, 0, 0 }, stub[0..10]);
     try testing.expectEqualSlices(u8, &.{ 0xbe, 4, 0, 0, 0 }, stub[10..15]);
     try testing.expectEqual(@as(u8, 0xe8), stub[15]); // init TLS
-    try testing.expectEqual(@as(u8, 0xe8), stub[20]); // _main
+    try testing.expectEqualSlices(u8, &.{ 0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00 }, stub[20..27]); // mmap
+    try testing.expectEqual(@as(u8, 0xe8), stub[84]); // _main
 }

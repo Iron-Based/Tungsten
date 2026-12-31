@@ -767,6 +767,7 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
 
     // Symbols. Section-relative TLS offsets are preserved through the merge;
     // they must never become process-global .data addresses.
+    var cum_bss: u64 = 0;
     for (members.items) |m| {
         var section_data_off = std.StringHashMap(u64).init(gpa);
         defer section_data_off.deinit();
@@ -774,9 +775,12 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
         defer section_tls_off.deinit();
         var section_tbss_off = std.StringHashMap(u64).init(gpa);
         defer section_tbss_off.deinit();
+        var section_bss_off = std.StringHashMap(u64).init(gpa);
+        defer section_bss_off.deinit();
         var running: u64 = 0;
         var running_tls: u64 = 0;
         var running_tbss: u64 = 0;
+        var running_bss: u64 = 0;
         for (m.sections.items) |sec| {
             if (isDataLikeSection(sec.name)) {
                 section_data_off.put(sec.name, running) catch {};
@@ -789,6 +793,9 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
                 running_tbss = alignTlsOffset(running_tbss, tlsSectionAlignment(sec));
                 section_tbss_off.put(sec.name, running_tbss) catch {};
                 running_tbss += sec.size;
+            } else if (isBssLikeSection(sec.name)) {
+                section_bss_off.put(sec.name, running_bss) catch {};
+                running_bss += sec.size;
             }
         }
         for (m.symbols.items) |sym| {
@@ -813,6 +820,13 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
                 sec = ".tbss";
                 const base = section_tbss_off.get(sym.section.?) orelse 0;
                 value = cum_tbss + base + sym.value;
+            } else if (isBssLikeSection(sym.section.?)) {
+                // Zero-filled process globals survive the merge: dropping
+                // them strands the relocations that reference them, which
+                // would then resolve against a synthesized stub.
+                sec = ".bss";
+                const base = section_bss_off.get(sym.section.?) orelse 0;
+                value = cum_bss + base + sym.value;
             } else {
                 continue;
             }
@@ -834,6 +848,7 @@ pub fn readArchiveObject(io: std.Io, gpa: Allocator, path: []const u8) !Object {
         }
         cum_tls += running_tls;
         cum_tbss += running_tbss;
+        cum_bss += running_bss;
     }
 
     // Carry over relocations whose storage survived the merge. Relocations

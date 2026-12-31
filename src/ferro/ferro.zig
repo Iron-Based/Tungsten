@@ -97,6 +97,7 @@ pub const applyRelocations = ferro_reloc.applyRelocations;
 const ferro_elf = @import("ferro_elf.zig");
 
 pub const buildLinuxStartStub = ferro_elf.buildLinuxStartStub;
+pub const linuxEntryStubSize = ferro_elf.linuxEntryStubSize;
 pub const writeExecutableElf = ferro_elf.writeExecutableElf;
 pub const writeExecutableElfToFile = ferro_elf.writeExecutableElfToFile;
 
@@ -265,7 +266,7 @@ fn dumpMergedImage(
     const has_tls = image.tls.len > 0 or image.tls_zero_fill_size > 0;
     const gap = switch (options.target) {
         .linux_x86_64 => blk: {
-            const entry_stub_size: u64 = if (has_tls) 34 else 14;
+            const entry_stub_size: u64 = ferro_elf.linuxEntryStubSize(has_tls);
             const phdr_count: u64 = if (has_tls) 4 else 2;
             const header_size: u64 = 64 + phdr_count * 56;
             const data_file_off = std.mem.alignForward(u64, header_size + data_base + entry_stub_size, 0x1000);
@@ -1404,13 +1405,24 @@ test "writeExecutableElf produces an ELF executable whose _start calls _main" {
     try std.testing.expectEqualSlices(u8, buf[text_file_off .. text_file_off + 2], &[_]u8{ 0x90, 0x90 });
 
     const stub_off = text_file_off + 2;
-    try std.testing.expectEqual(0xe8, buf[stub_off]); // E8 = call rel32
-    // disp = main_addr(42) - start_offset(2) - 5 = 35 = 0x23 (little-endian).
-    try std.testing.expectEqualSlices(u8, buf[stub_off + 1 .. stub_off + 5], &[_]u8{ 0x23, 0x00, 0x00, 0x00 });
+    // The stub maps the scratch stack first (mov rax, 9 = mmap).
+    try std.testing.expectEqualSlices(
+        u8,
+        buf[stub_off .. stub_off + 7],
+        &[_]u8{ 0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00 },
+    );
+    // call _main at stub offset 64: E8 = call rel32.
+    // disp = main_addr(42) - start_offset(2) - 64 - 5 = -29 (little-endian).
+    try std.testing.expectEqual(0xe8, buf[stub_off + 64]);
+    try std.testing.expectEqualSlices(
+        u8,
+        buf[stub_off + 65 .. stub_off + 69],
+        &[_]u8{ 0xe3, 0xff, 0xff, 0xff },
+    );
     // mov edi,eax; mov eax,60; syscall
     try std.testing.expectEqualSlices(
         u8,
-        buf[stub_off + 5 .. stub_off + 14],
+        buf[stub_off + 69 .. stub_off + 78],
         &[_]u8{ 0x89, 0xc7, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x0f, 0x05 },
     );
 }
@@ -1503,9 +1515,20 @@ test "linkObject writes an ELF executable whose entry _start calls _main" {
 
     const text_file_off: u64 = 64 + 2 * 56;
     const stub_off = text_file_off + 2; // after 2 bytes of merged .text
-    try std.testing.expectEqual(0xe8, exe_bytes[stub_off]); // call rel32
-    // disp = main_addr(0) - start_offset(2) - 5 = -7 = 0xfffffff9 (little-endian: f9 ff ff ff).
-    try std.testing.expectEqualSlices(u8, exe_bytes[stub_off + 1 .. stub_off + 5], &[_]u8{ 0xf9, 0xff, 0xff, 0xff });
+    // The stub maps the scratch stack first (mov rax, 9 = mmap).
+    try std.testing.expectEqualSlices(
+        u8,
+        exe_bytes[stub_off .. stub_off + 7],
+        &[_]u8{ 0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00 },
+    );
+    // call _main at stub offset 64.
+    // disp = main_addr(0) - start_offset(2) - 64 - 5 = -71 (little-endian).
+    try std.testing.expectEqual(0xe8, exe_bytes[stub_off + 64]);
+    try std.testing.expectEqualSlices(
+        u8,
+        exe_bytes[stub_off + 65 .. stub_off + 69],
+        &[_]u8{ 0xb9, 0xff, 0xff, 0xff },
+    );
 }
 
 test "linkObjects resolves a relocated call between ELF module objects" {

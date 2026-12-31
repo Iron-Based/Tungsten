@@ -15,11 +15,7 @@ const PeSubsystemGui: u16 = 2;
 const PeCharacteristicsExecImage: u16 = 0x0002;
 const PeCharacteristicsRelocsStripped: u16 = 0x0001;
 const PeCharacteristicsLargeAddressAware: u16 = 0x0020;
-const PeSectionCount: u16 = 3; // .text, .data, .bss
-const PeSectionText: u16 = 0;
-const PeSectionData: u16 = 1;
-const PeSectionBss: u16 = 2;
-
+const PeSectionCount: u16 = 2; // .text, .data (.bss rides inside .data's tail)
 const PeFileAlign: u64 = 0x200;
 const PeSecAlign: u64 = 0x1000;
 const PeImageBase: u64 = 0x140000000;
@@ -114,16 +110,18 @@ pub fn writeExecutablePe(
 
     const full_text_size = text_size + stub.len;
 
+    // The linker maps .bss symbols directly after the merged .data content,
+    // so the zero-fill tail rides inside .data's virtual range (the loader
+    // zeroes the bytes past SizeOfRawData) instead of a separate section.
     // TLS has a file-backed initialization template and an optional zero-fill
-    // tail. The 40-byte IMAGE_TLS_DIRECTORY64 lives at the end of .data.
+    // tail. The 40-byte IMAGE_TLS_DIRECTORY64 lives after that tail.
     const emit_tls = image.tls.len > 0 or image.tls_zero_fill_size > 0;
     const tls_directory_size: u64 = if (emit_tls) 40 else 0;
-    const full_data_size = data_size + tls_directory_size;
+    const full_data_size = data_size + image.bss_size + tls_directory_size;
 
     // Zero-size sections would place their VA at/above SizeOfImage, which the
     // Windows loader rejects. Emit only sections that have actual content.
-    const emit_bss = image.bss_size > 0;
-    const sec_count: u16 = 2 + @as(u16, if (emit_tls) 1 else 0) + @as(u16, if (emit_bss) 1 else 0);
+    const sec_count: u16 = 2 + @as(u16, if (emit_tls) 1 else 0);
 
     const headers_raw_size: u64 = 64 + 4 + 20 + @as(u64, PeSizeOfOptionalHeader) + @as(u64, sec_count) * 40;
     const size_of_headers = alignUp(headers_raw_size, PeFileAlign);
@@ -142,9 +140,7 @@ pub fn writeExecutablePe(
     const data_sec_vaddr = alignUp(text_sec_vaddr_final + full_text_size, PeSecAlign);
     const data_sec_end = alignUp(data_sec_vaddr + full_data_size, PeSecAlign);
     const tls_sec_vaddr = data_sec_end;
-    const tls_sec_end = if (emit_tls) alignUp(tls_sec_vaddr + image.tls.len + image.tls_zero_fill_size, PeSecAlign) else data_sec_end;
-    const bss_sec_vaddr = tls_sec_end;
-    const size_of_image = if (emit_bss) alignUp(bss_sec_vaddr + image.bss_size, PeSecAlign) else tls_sec_end;
+    const size_of_image = if (emit_tls) alignUp(tls_sec_vaddr + image.tls.len + image.tls_zero_fill_size, PeSecAlign) else data_sec_end;
 
     const subsystem_val = if (subsystem == .gui) PeSubsystemGui else PeSubsystemConsole;
     // AddressOfEntryPoint is an RVA (relative to the image base), not a VA.
@@ -249,7 +245,7 @@ pub fn writeExecutablePe(
     else
         0;
     const import_desc_size: u64 = if (import_desc_rva != 0) image.import_desc_size else 0;
-    const tls_directory_rva: u64 = if (emit_tls) data_sec_vaddr + data_size else 0;
+    const tls_directory_rva: u64 = if (emit_tls) data_sec_vaddr + data_size + image.bss_size else 0;
     var di: u32 = 0;
     while (di < PeNumberOfRvaAndSizes) : (di += 1) {
         if (di == 1) {
@@ -289,7 +285,7 @@ pub fn writeExecutablePe(
     sec_vsizes[1] = full_data_size;
     sec_file_offs[1] = data_file_off;
     sec_raw_sizes[1] = data_raw_size;
-    var next_sec: usize = 2;
+    const next_sec: usize = 2;
     if (emit_tls) {
         sec_names[next_sec] = ".tls";
         sec_characteristics[next_sec] = 0xC0000040;
@@ -297,15 +293,6 @@ pub fn writeExecutablePe(
         sec_vsizes[next_sec] = image.tls.len + image.tls_zero_fill_size;
         sec_file_offs[next_sec] = tls_file_off;
         sec_raw_sizes[next_sec] = tls_raw_size;
-        next_sec += 1;
-    }
-    if (emit_bss) {
-        sec_names[next_sec] = ".bss";
-        sec_characteristics[next_sec] = 0x80000080;
-        sec_vaddrs[next_sec] = bss_sec_vaddr;
-        sec_vsizes[next_sec] = image.bss_size;
-        sec_file_offs[next_sec] = 0;
-        sec_raw_sizes[next_sec] = 0;
     }
 
     var si: usize = 0;
@@ -344,7 +331,7 @@ pub fn writeExecutablePe(
         for (image.tls, 0..image.tls.len) |b, i| {
             buf[tls_file_off + @as(u64, i)] = b;
         }
-        const directory_off = data_file_off + data_size;
+        const directory_off = data_file_off + data_size + image.bss_size;
         putU64At(buf, directory_off + 0, PeImageBase + tls_sec_vaddr); // StartAddressOfRawData
         putU64At(buf, directory_off + 8, PeImageBase + tls_sec_vaddr + image.tls.len); // EndAddressOfRawData
         putU64At(buf, directory_off + 16, PeImageBase + data_sec_vaddr + image.tls_index_offset); // AddressOfIndex

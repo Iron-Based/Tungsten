@@ -629,6 +629,7 @@ let class_text: u8 = 0
 let class_data: u8 = 1
 let class_tls: u8 = 2
 let class_tbss: u8 = 3
+let class_bss: u8 = 4
 let class_other: u8 = 255
 
 fn is_data_like(name: String) -> bool {
@@ -647,11 +648,19 @@ fn is_tls_bss(name: String) -> bool {
     return string_eq(name, ".tbss")
 }
 
+fn is_bss_like(name: String) -> bool {
+    if name.len < 4 { return false }
+    if name[0] != 46 || name[1] != 98 || name[2] != 115 || name[3] != 115 { return false }
+    if name.len == 4 { return true }
+    return name[4] == 46
+}
+
 fn section_class(name: String) -> u8 {
     if string_eq(name, ".text") { return class_text }
     if is_data_like(name) { return class_data }
     if is_tls_data(name) { return class_tls }
     if is_tls_bss(name) { return class_tbss }
+    if is_bss_like(name) { return class_bss }
     return class_other
 }
 
@@ -903,6 +912,7 @@ fn read_archive_bytes(out: &mut be_ferro_types.Object, file_bytes: []u8) -> u8 {
     mut cum_data: u64 = 0
     mut cum_tls: u64 = 0
     mut cum_tbss: u64 = 0
+    mut cum_bss: u64 = 0
     m = 0
     while m < members.len {
         let member = list.read_at[be_ferro_types.Object](members.data, m)
@@ -942,6 +952,14 @@ fn read_archive_bytes(out: &mut be_ferro_types.Object, file_bytes: []u8) -> u8 {
                         section_len = 4
                         has_section = 1
                         value = cum_tbss + member_section_offset(&member, sec_name, class_tbss) + sym.value
+                    } else if is_bss_like(sec_name) {
+                        // Zero-filled globals survive the merge so their
+                        // relocations resolve to writable storage rather than
+                        // to a synthesized stub.
+                        section_start = { intern_name(out, ".bss") }
+                        section_len = 4
+                        has_section = 1
+                        value = cum_bss + member_section_offset(&member, sec_name, class_bss) + sym.value
                     } else {
                         keep = false
                     }
@@ -976,6 +994,7 @@ fn read_archive_bytes(out: &mut be_ferro_types.Object, file_bytes: []u8) -> u8 {
         }
         cum_tls += member_class_total(&member, class_tls)
         cum_tbss += member_class_total(&member, class_tbss)
+        cum_bss += member_class_total(&member, class_bss)
         m += 1 as usize
     }
 

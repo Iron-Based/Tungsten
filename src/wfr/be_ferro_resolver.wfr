@@ -121,11 +121,12 @@ fn collect_program_defined(program: &be_ferro_types.Object) -> be_ferro_types.Na
     return set
 }
 
-// Tag for a defined symbol's section: text, data, initialized TLS, or the
-// TLS zero-fill.
+// Tag for a defined symbol's section: text, data, bss, initialized TLS, or
+// the TLS zero-fill.
 fn section_tag_of(obj: &be_ferro_types.Object, sym: &be_ferro_types.Symbol) -> u8 {
-    let name = { be_ferro_types.symbol_name(obj, sym) }
+    let name = { be_ferro_types.symbol_section_name(obj, sym) }
     if string_eq(name, ".data") { return be_ferro_types.data_section() }
+    if string_eq(name, ".bss") { return be_ferro_types.bss_section() }
     if string_eq(name, ".tls") { return be_ferro_types.tls_section() }
     if string_eq(name, ".tls$") { return be_ferro_types.tls_section() }
     if string_eq(name, ".tdata") { return be_ferro_types.tls_section() }

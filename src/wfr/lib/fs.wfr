@@ -11,6 +11,7 @@ import mem
 
 extern fn wfr_std_file_read(path: String, dst: String) -> i64
 extern fn wfr_std_file_write(path: String, data: String) -> i64
+extern fn wfr_std_file_write_executable(path: String, data: String) -> i64
 extern fn wfr_std_file_exists(path: String) -> i32
 extern fn wfr_std_file_delete(path: String) -> i64
 
@@ -62,6 +63,17 @@ fn write_file(path: String, data: []u8) -> Result[usize, FileError] {
 fn write_file_bytes(path: String, data: usize, len: usize) -> Result[usize, FileError] {
     let desc = mem.raw_slice[u8](data, len)
     let n = wfr_std_file_write(path, desc)
+    if n >= 0 {
+        return Ok(n as usize)
+    }
+    return Err(code_to_error(n))
+}
+
+// The executable spelling: a freshly created file gets the executable mode
+// (0755) so linked programs start on Linux. Windows ignores the distinction.
+fn write_executable_file_bytes(path: String, data: usize, len: usize) -> Result[usize, FileError] {
+    let desc = mem.raw_slice[u8](data, len)
+    let n = wfr_std_file_write_executable(path, desc)
     if n >= 0 {
         return Ok(n as usize)
     }

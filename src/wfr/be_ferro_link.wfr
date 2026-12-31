@@ -8,6 +8,7 @@
 // with the TLS template as its own buffer. Executable emission is the next
 // layer.
 
+import be_ferro_elf
 import be_ferro_resolver
 import be_ferro_types
 import lib::list
@@ -691,6 +692,72 @@ fn symbol_needs_stub(
     return true
 }
 
+// Compiler-rt helpers the Zig-built runtime archive leaves undefined.
+// `@memcpy`/`@memmove`/`@memset` lower to calls to these C-ABI symbols, so a
+// silent `ret` stub would leave path buffers and strings uninitialized. All
+// three return `dst` in `rax` and use the System V / Win64 argument registers
+// (`rdi`, `rsi`, `rdx`), which agree on x86_64.
+fn builtin_helper_size(name: String) -> u64 {
+    if string_eq(name, "memcpy") { return 9 as u64 }
+    if string_eq(name, "memmove") { return 45 as u64 }
+    if string_eq(name, "memset") { return 15 as u64 }
+    return 0
+}
+
+fn emit_builtin_helper(name: String, addr: usize, off: u64) {
+    let at = addr + off as usize
+    mut i: usize = 0
+    if string_eq(name, "memcpy") {
+        let code: [9]u8 = [0x48, 0x89, 0xf8, 0x48, 0x89, 0xd1, 0xf3, 0xa4, 0xc3]
+        while i < 9 {
+            unsafe { ((at + i) as &mut u8).* = code[i] }
+            i += 1 as usize
+        }
+        return
+    }
+    if string_eq(name, "memmove") {
+        let code: [45]u8 = [
+            0x48, 0x89, 0xf8,
+            0x48, 0x89, 0xd1,
+            0x48, 0x85, 0xc9,
+            0x74, 0x1e,
+            0x48, 0x39, 0xf7,
+            0x76, 0x1a,
+            0x49, 0x89, 0xf0,
+            0x49, 0x01, 0xc8,
+            0x4c, 0x39, 0xc7,
+            0x73, 0x0f,
+            0xfd,
+            0x48, 0x8d, 0x7c, 0x0f, 0xff,
+            0x48, 0x8d, 0x74, 0x0e, 0xff,
+            0xf3, 0xa4,
+            0xfc,
+            0xc3,
+            0xf3, 0xa4,
+            0xc3,
+        ]
+        while i < 45 {
+            unsafe { ((at + i) as &mut u8).* = code[i] }
+            i += 1 as usize
+        }
+        return
+    }
+    if string_eq(name, "memset") {
+        let code: [15]u8 = [
+            0x49, 0x89, 0xf8,
+            0x48, 0x89, 0xd1,
+            0x40, 0x88, 0xf0,
+            0xf3, 0xaa,
+            0x4c, 0x89, 0xc0,
+            0xc3,
+        ]
+        while i < 15 {
+            unsafe { ((at + i) as &mut u8).* = code[i] }
+            i += 1 as usize
+        }
+    }
+}
+
 // .tls is the archive merge's canonical spelling; the other two are accepted
 // for directly-read COFF and ELF objects.
 fn tls_data_section_index(obj: &be_ferro_types.Object) -> i64 {
@@ -810,11 +877,12 @@ fn apply_relocations(
         i += 1 as usize
     }
 
-    // Split undefined symbols into OS imports (Windows kernel32/ntdll) vs.
-    // unresolved. On Linux (or for any non-import name) there are no import
-    // thunks: an undefined symbol referenced by the *program* is a hard
-    // error rather than a silent `ret` stub. Symbols that only the runtime
-    // archive references internally (e.g. compiler-rt helpers) keep a `ret`
+    // Split undefined symbols into OS imports (Windows kernel32/ntdll),
+    // synthesized compiler-rt helpers, and unresolved. On Linux (or for any
+    // non-import name) there are no import thunks: an undefined symbol
+    // referenced by the *program* is a hard error rather than a silent `ret`
+    // stub. Runtime-internal compiler-rt helpers get real implementations;
+    // anything else the runtime archive references internally keeps a `ret`
     // stub.
 
     mut import_names = { be_ferro_types.new_name_list() }
@@ -825,10 +893,13 @@ fn apply_relocations(
     while u < undef_count {
         let name = { be_ferro_types.table_simple_name(&undef_names, u) }
         let dll = { be_ferro_types.os_import_dll(name, target) }
+        let helper_size = { builtin_helper_size(name) }
         if dll != be_ferro_types.no_import() {
             { be_ferro_types.table_add_name(&mut import_names, name) }
             { let _ = list.append[u8](&mut import_dlls, dll) }
             stub_total_size = stub_total_size + 6
+        } else if helper_size > 0 {
+            stub_total_size = stub_total_size + helper_size
         } else {
             // Is this name referenced by the program object?
             let prog_undef_count = { be_ferro_types.table_len(&prog_undef_names) }
@@ -871,19 +942,27 @@ fn apply_relocations(
         if imported {
             cur = cur + 6
         } else {
-            cur = cur + 1
+            let helper_size = { builtin_helper_size(name) }
+            let step = if helper_size > 0 { helper_size } else { 1 as u64 }
+            cur = cur + step
         }
         u += 1 as usize
     }
 
-    // Fill runtime-internal stubs with `ret`.
+    // Fill runtime-internal stubs: compiler-rt helpers get real code,
+    // everything else a `ret`.
     u = 0
     while u < undef_count {
         let name = { be_ferro_types.table_simple_name(&undef_names, u) }
         let imported = { be_ferro_types.is_os_import(name, target) }
         if !imported {
             let off = { be_ferro_types.table_get_stub(&stub_offsets, name) }
-            merged_text[off as usize] = 0xc3
+            let helper_size = { builtin_helper_size(name) }
+            if helper_size > 0 {
+                { emit_builtin_helper(name, text_addr, off) }
+            } else {
+                merged_text[off as usize] = 0xc3
+            }
             { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), off) }
         }
         u += 1 as usize
@@ -907,7 +986,7 @@ fn apply_relocations(
         // PT_LOAD segments must not share a page with incompatible
         // permissions, especially the page containing the entry stub.
         let has_tls = merged_tls_size + merged_tbss_size > 0
-        let entry_stub_size: u64 = if has_tls { 34 as u64 } else { 14 as u64 }
+        let entry_stub_size: u64 = be_ferro_elf.linux_entry_stub_size(has_tls)
         let phdr_count: u64 = if has_tls { 4 as u64 } else { 2 as u64 }
         let header_size: u64 = 64 as u64 + phdr_count * 56 as u64
         let data_file_off = align_up_u64(header_size + data_base + entry_stub_size, 4096)
@@ -921,79 +1000,6 @@ fn apply_relocations(
     let tls_index_offset = if emit_tls_index { align_up_u64(ordinary_data_size, 4) } else { ordinary_data_size }
     let tls_index_size: u64 = if emit_tls_index { 4 as u64 } else { 0 as u64 }
     let import_data_offset = tls_index_offset + tls_index_size
-
-    // Program-defined symbols (.text/.data/TLS only).
-    let program_symbols = program.symbols_len
-    i = 0
-    while i < program_symbols {
-        let sym = { be_ferro_types.symbol_at(program, i) }
-        if sym.has_section != 0 {
-            let name = { be_ferro_types.symbol_name(program, &sym) }
-            let dotted = name.len > 0 && name[0] == 46
-            if !dotted {
-                let section_name = { be_ferro_types.symbol_section_name(program, &sym) }
-                if string_eq(section_name, ".text") {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), sym.value) }
-                } else if string_eq(section_name, ".data") {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), data_base + sym.value) }
-                } else if is_tls_data_section_name(section_name) {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), sym.value) }
-                } else if string_eq(section_name, ".tbss") {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), merged_tls_size + sym.value) }
-                }
-            }
-        }
-        i += 1 as usize
-    }
-
-    // Runtime-defined symbols (.text/.data/TLS only). First definition wins.
-    let runtime_symbols = runtime.symbols_len
-    i = 0
-    while i < runtime_symbols {
-        let sym = { be_ferro_types.symbol_at(runtime, i) }
-        if sym.has_section != 0 {
-            let name = { be_ferro_types.symbol_name(runtime, &sym) }
-            let dotted = name.len > 0 && name[0] == 46
-            if !dotted {
-                let section_name = { be_ferro_types.symbol_section_name(runtime, &sym) }
-                if string_eq(section_name, ".text") {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), prog_text_size + sym.value) }
-                } else if string_eq(section_name, ".data") {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), data_base + prog_data_size + sym.value) }
-                } else if is_tls_data_section_name(section_name) {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), rt_tls_base + sym.value) }
-                } else if string_eq(section_name, ".tbss") {
-                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), merged_tls_size + rt_tbss_base + sym.value) }
-                }
-            }
-        }
-        i += 1 as usize
-    }
-
-    // Resolved undefined program symbols point to runtime definitions,
-    // adjusted to merged addresses.
-    let resolved_map = { be_ferro_types.resolved_map(resolved) }
-    let resolved_count = { be_ferro_types.table_len(&resolved_map) }
-    mut r: usize = 0
-    while r < resolved_count {
-        let row = { be_ferro_types.table_symbol_row(&resolved_map, r) }
-        let name = { be_ferro_types.table_symbol_name(&resolved_map, r) }
-        let tag = row.section
-        let text_tag = { be_ferro_types.text_section() }
-        let data_tag = { be_ferro_types.data_section() }
-        let tls_tag = { be_ferro_types.tls_section() }
-        let tbss_tag = { be_ferro_types.tbss_section() }
-        if tag == text_tag {
-            { be_ferro_types.table_put_symbol(&mut symbols, name, text_tag, prog_text_size + row.value) }
-        } else if tag == data_tag {
-            { be_ferro_types.table_put_symbol(&mut symbols, name, data_tag, data_base + prog_data_size + row.value) }
-        } else if tag == tls_tag {
-            { be_ferro_types.table_put_symbol(&mut symbols, name, tls_tag, rt_tls_base + row.value) }
-        } else if tag == tbss_tag {
-            { be_ferro_types.table_put_symbol(&mut symbols, name, tls_tag, merged_tls_size + rt_tbss_base + row.value) }
-        }
-        r += 1 as usize
-    }
 
     // Add kernel32 import thunks to the symbol map (thunk code filled below).
     let import_count = { be_ferro_types.table_len(&import_names) }
@@ -1035,6 +1041,91 @@ fn apply_relocations(
     // Build merged .data: program data, runtime data, the optional TLS index
     // cell, then the import block (whose IAT slots the loader patches).
     let merged_data_size = import_data_offset + block_len as u64
+
+    // Zero-filled .bss lives in the RW segment's memsz tail directly after
+    // the initialized .data image, so its symbols are writable-data addresses.
+    let bss_data_base = data_base + merged_data_size
+
+    // Program-defined symbols (.text/.data/.bss/TLS only).
+    let program_symbols = program.symbols_len
+    i = 0
+    while i < program_symbols {
+        let sym = { be_ferro_types.symbol_at(program, i) }
+        if sym.has_section != 0 {
+            let name = { be_ferro_types.symbol_name(program, &sym) }
+            let dotted = name.len > 0 && name[0] == 46
+            if !dotted {
+                let section_name = { be_ferro_types.symbol_section_name(program, &sym) }
+                if string_eq(section_name, ".text") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), sym.value) }
+                } else if string_eq(section_name, ".data") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), data_base + sym.value) }
+                } else if string_eq(section_name, ".bss") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), bss_data_base + sym.value) }
+                } else if is_tls_data_section_name(section_name) {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), sym.value) }
+                } else if string_eq(section_name, ".tbss") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), merged_tls_size + sym.value) }
+                }
+            }
+        }
+        i += 1 as usize
+    }
+
+    // Runtime-defined symbols (.text/.data/.bss/TLS only). First definition wins.
+    let runtime_symbols = runtime.symbols_len
+    i = 0
+    while i < runtime_symbols {
+        let sym = { be_ferro_types.symbol_at(runtime, i) }
+        if sym.has_section != 0 {
+            let name = { be_ferro_types.symbol_name(runtime, &sym) }
+            let dotted = name.len > 0 && name[0] == 46
+            if !dotted {
+                let section_name = { be_ferro_types.symbol_section_name(runtime, &sym) }
+                if string_eq(section_name, ".text") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.text_section(), prog_text_size + sym.value) }
+                } else if string_eq(section_name, ".data") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), data_base + prog_data_size + sym.value) }
+                } else if string_eq(section_name, ".bss") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.data_section(), bss_data_base + prog_bss_size + sym.value) }
+                } else if is_tls_data_section_name(section_name) {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), rt_tls_base + sym.value) }
+                } else if string_eq(section_name, ".tbss") {
+                    { be_ferro_types.table_put_symbol(&mut symbols, name, be_ferro_types.tls_section(), merged_tls_size + rt_tbss_base + sym.value) }
+                }
+            }
+        }
+        i += 1 as usize
+    }
+
+    // Resolved undefined program symbols point to runtime definitions,
+    // adjusted to merged addresses.
+    let resolved_map = { be_ferro_types.resolved_map(resolved) }
+    let resolved_count = { be_ferro_types.table_len(&resolved_map) }
+    mut r: usize = 0
+    while r < resolved_count {
+        let row = { be_ferro_types.table_symbol_row(&resolved_map, r) }
+        let name = { be_ferro_types.table_symbol_name(&resolved_map, r) }
+        let tag = row.section
+        let text_tag = { be_ferro_types.text_section() }
+        let data_tag = { be_ferro_types.data_section() }
+        let bss_tag = { be_ferro_types.bss_section() }
+        let tls_tag = { be_ferro_types.tls_section() }
+        let tbss_tag = { be_ferro_types.tbss_section() }
+        if tag == text_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, text_tag, prog_text_size + row.value) }
+        } else if tag == data_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, data_tag, data_base + prog_data_size + row.value) }
+        } else if tag == bss_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, data_tag, bss_data_base + prog_bss_size + row.value) }
+        } else if tag == tls_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, tls_tag, rt_tls_base + row.value) }
+        } else if tag == tbss_tag {
+            { be_ferro_types.table_put_symbol(&mut symbols, name, tls_tag, merged_tls_size + rt_tbss_base + row.value) }
+        }
+        r += 1 as usize
+    }
+
     let data_addr = { mem.alloc(merged_data_size as usize) }
     { zero_bytes(data_addr, merged_data_size as usize) }
     let merged_data = { mem.raw_slice[u8](data_addr, merged_data_size as usize) }

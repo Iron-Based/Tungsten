@@ -117,50 +117,192 @@ fn i64_as_u64(value: i64) -> u64 {
     return value as u64
 }
 
+// The synthesized `_start` maps a 256 MiB scratch stack and switches to it
+// before calling `_main` (deeply recursive Wolframite programs — the resolver,
+// semantic checks — outrun the default 8 MiB process stack); when the mapping
+// fails it falls back to the kernel-provided stack. Mirrors the seed's
+// ferro_elf.zig stubs byte for byte.
+fn linux_entry_stub_size(has_tls: bool) -> u64 {
+    if has_tls { return 98 as u64 }
+    return 78 as u64
+}
+
 fn build_start_stub(main_addr: u64, stub_addr: u64) -> []u8 {
-    let stub_addr_raw = { mem.alloc(14) }
-    let stub = { mem.raw_slice[u8](stub_addr_raw, 14) }
-    stub[0] = 0xe8
-    let disp = main_addr as i64 - stub_addr as i64 - 5
-    { put_u32(stub, 1, disp as u32) }
-    stub[5] = 0x89
-    stub[6] = 0xc7
-    stub[7] = 0xb8
-    stub[8] = 0x3c
-    stub[9] = 0x00
+    let stub_addr_raw = { mem.alloc(78) }
+    let stub = { mem.raw_slice[u8](stub_addr_raw, 78) }
+    // mov rax, 9 (mmap)
+    stub[0] = 0x48
+    stub[1] = 0xc7
+    stub[2] = 0xc0
+    stub[3] = 0x09
+    stub[4] = 0x00
+    stub[5] = 0x00
+    stub[6] = 0x00
+    // mov rdi, 0 (addr: kernel picks)
+    stub[7] = 0x48
+    stub[8] = 0xc7
+    stub[9] = 0xc7
     stub[10] = 0x00
     stub[11] = 0x00
-    stub[12] = 0x0f
-    stub[13] = 0x05
+    stub[12] = 0x00
+    stub[13] = 0x00
+    // movabs rsi, 256 MiB (length)
+    stub[14] = 0x48
+    stub[15] = 0xbe
+    { put_u64(stub, 16, 268435456) }
+    // mov edx, 3 (PROT_READ | PROT_WRITE)
+    stub[24] = 0xba
+    stub[25] = 0x03
+    stub[26] = 0x00
+    stub[27] = 0x00
+    stub[28] = 0x00
+    // mov r10, 0x22 (MAP_PRIVATE | MAP_ANONYMOUS)
+    stub[29] = 0x49
+    stub[30] = 0xc7
+    stub[31] = 0xc2
+    stub[32] = 0x22
+    stub[33] = 0x00
+    stub[34] = 0x00
+    stub[35] = 0x00
+    // mov r8, -1 (fd)
+    stub[36] = 0x49
+    stub[37] = 0xc7
+    stub[38] = 0xc0
+    stub[39] = 0xff
+    stub[40] = 0xff
+    stub[41] = 0xff
+    stub[42] = 0xff
+    // xor r9, r9 (offset)
+    stub[43] = 0x4d
+    stub[44] = 0x31
+    stub[45] = 0xc9
+    // syscall
+    stub[46] = 0x0f
+    stub[47] = 0x05
+    // cmp rax, 0xfffff000 (mmap error range)
+    stub[48] = 0x48
+    stub[49] = 0x3d
+    stub[50] = 0x00
+    stub[51] = 0xf0
+    stub[52] = 0xff
+    stub[53] = 0xff
+    // jae +8: on failure keep the kernel-provided stack
+    stub[54] = 0x73
+    stub[55] = 0x08
+    // lea rsp, [rax + 0x0fffff00] — top of the new stack, 16-aligned
+    stub[56] = 0x48
+    stub[57] = 0x8d
+    stub[58] = 0xa0
+    stub[59] = 0x00
+    stub[60] = 0xff
+    stub[61] = 0xff
+    stub[62] = 0x0f
+    stub[63] = 0x90
+    // call _main
+    stub[64] = 0xe8
+    let disp = main_addr as i64 - (stub_addr + 64) as i64 - 5
+    { put_u32(stub, 65, disp as u32) }
+    stub[69] = 0x89
+    stub[70] = 0xc7
+    stub[71] = 0xb8
+    stub[72] = 0x3c
+    stub[73] = 0x00
+    stub[74] = 0x00
+    stub[75] = 0x00
+    stub[76] = 0x0f
+    stub[77] = 0x05
     return stub
 }
 
 fn build_tls_start_stub(main_addr: u64, init_tls_addr: u64, stub_addr: u64, phdr_vaddr: u64, phdr_count: u16) -> []u8 {
-    let stub_addr_raw = { mem.alloc(34) }
-    let stub = { mem.raw_slice[u8](stub_addr_raw, 34) }
+    let stub_addr_raw = { mem.alloc(98) }
+    let stub = { mem.raw_slice[u8](stub_addr_raw, 98) }
+    // movabs rdi, phdr_vaddr
     stub[0] = 0x48
     stub[1] = 0xbf
     { put_u64(stub, 2, phdr_vaddr) }
+    // mov esi, phdr_count
     stub[10] = 0xbe
     { put_u32(stub, 11, phdr_count as u32) }
-
+    // call init_tls (on the kernel-provided stack)
     stub[15] = 0xe8
     let init_disp = init_tls_addr as i64 - (stub_addr + 15) as i64 - 5
     { put_u32(stub, 16, init_disp as u32) }
 
-    stub[20] = 0xe8
-    let main_disp = main_addr as i64 - (stub_addr + 20) as i64 - 5
-    { put_u32(stub, 21, main_disp as u32) }
-
-    stub[25] = 0x89
-    stub[26] = 0xc7
-    stub[27] = 0xb8
-    stub[28] = 0x3c
-    stub[29] = 0
-    stub[30] = 0
-    stub[31] = 0
-    stub[32] = 0x0f
-    stub[33] = 0x05
+    // mmap(0, 256 MiB, RW, PRIVATE|ANONYMOUS, -1, 0)
+    stub[20] = 0x48
+    stub[21] = 0xc7
+    stub[22] = 0xc0
+    stub[23] = 0x09
+    stub[24] = 0x00
+    stub[25] = 0x00
+    stub[26] = 0x00
+    stub[27] = 0x48
+    stub[28] = 0xc7
+    stub[29] = 0xc7
+    stub[30] = 0x00
+    stub[31] = 0x00
+    stub[32] = 0x00
+    stub[33] = 0x00
+    stub[34] = 0x48
+    stub[35] = 0xbe
+    { put_u64(stub, 36, 268435456) }
+    stub[44] = 0xba
+    stub[45] = 0x03
+    stub[46] = 0x00
+    stub[47] = 0x00
+    stub[48] = 0x00
+    stub[49] = 0x49
+    stub[50] = 0xc7
+    stub[51] = 0xc2
+    stub[52] = 0x22
+    stub[53] = 0x00
+    stub[54] = 0x00
+    stub[55] = 0x00
+    stub[56] = 0x49
+    stub[57] = 0xc7
+    stub[58] = 0xc0
+    stub[59] = 0xff
+    stub[60] = 0xff
+    stub[61] = 0xff
+    stub[62] = 0xff
+    stub[63] = 0x4d
+    stub[64] = 0x31
+    stub[65] = 0xc9
+    stub[66] = 0x0f
+    stub[67] = 0x05
+    // cmp rax, 0xfffff000
+    stub[68] = 0x48
+    stub[69] = 0x3d
+    stub[70] = 0x00
+    stub[71] = 0xf0
+    stub[72] = 0xff
+    stub[73] = 0xff
+    // jae +8: on failure keep the kernel-provided stack
+    stub[74] = 0x73
+    stub[75] = 0x08
+    // lea rsp, [rax + 0x0fffff00]
+    stub[76] = 0x48
+    stub[77] = 0x8d
+    stub[78] = 0xa0
+    stub[79] = 0x00
+    stub[80] = 0xff
+    stub[81] = 0xff
+    stub[82] = 0x0f
+    stub[83] = 0x90
+    // call _main
+    stub[84] = 0xe8
+    let main_disp = main_addr as i64 - (stub_addr + 84) as i64 - 5
+    { put_u32(stub, 85, main_disp as u32) }
+    stub[89] = 0x89
+    stub[90] = 0xc7
+    stub[91] = 0xb8
+    stub[92] = 0x3c
+    stub[93] = 0
+    stub[94] = 0
+    stub[95] = 0
+    stub[96] = 0x0f
+    stub[97] = 0x05
     return stub
 }
 
@@ -346,7 +488,9 @@ fn write_executable_elf_to_file(image: &be_ferro_types.MergedImage, entry_symbol
     let len = bytes.len as usize
     if len == 0 { return be_ferro_types.write_failed_error() }
     let address = unsafe { (&bytes[0]) as usize }
-    let result = { fs.write_file_bytes(path, address, len) }
+    // Executables are written with the executable mode so they start on
+    // Linux without a separate chmod.
+    let result = { fs.write_executable_file_bytes(path, address, len) }
     return match result {
         Ok(_) => be_ferro_types.ok_error(),
         Err(_) => be_ferro_types.write_failed_error(),

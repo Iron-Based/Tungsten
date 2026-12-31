@@ -173,6 +173,51 @@ fn symbolNeedsStub(
     return true;
 }
 
+/// Machine code for compiler-rt helpers the Zig-built runtime archive leaves
+/// undefined. `@memcpy`/`@memmove`/`@memset` lower to calls to these C-ABI
+/// symbols, so a silent `ret` stub would leave path buffers and strings
+/// uninitialized. All three return `dst` in `rax` and use the System V / Win64
+/// argument registers (`rdi`, `rsi`, `rdx`), which agree on x86_64.
+fn builtinHelperCode(name: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, name, "memcpy")) {
+        // mov rax, rdi; mov rcx, rdx; rep movsb; ret
+        return &.{ 0x48, 0x89, 0xf8, 0x48, 0x89, 0xd1, 0xf3, 0xa4, 0xc3 };
+    }
+    if (std.mem.eql(u8, name, "memmove")) {
+        return &.{
+            0x48, 0x89, 0xf8, // mov rax, rdi
+            0x48, 0x89, 0xd1, // mov rcx, rdx
+            0x48, 0x85, 0xc9, // test rcx, rcx
+            0x74, 0x1e, // jz .done
+            0x48, 0x39, 0xf7, // cmp rdi, rsi
+            0x76, 0x1a, // jbe .forward
+            0x49, 0x89, 0xf0, // mov r8, rsi
+            0x49, 0x01, 0xc8, // add r8, rcx
+            0x4c, 0x39, 0xc7, // cmp rdi, r8
+            0x73, 0x0f, // jae .forward
+            0xfd, // std
+            0x48, 0x8d, 0x7c, 0x0f, 0xff, // lea rdi, [rdi + rcx - 1]
+            0x48, 0x8d, 0x74, 0x0e, 0xff, // lea rsi, [rsi + rcx - 1]
+            0xf3, 0xa4, // rep movsb (backward)
+            0xfc, // cld
+            0xc3, // ret
+            0xf3, 0xa4, // .forward: rep movsb
+            0xc3, // .done/.ret: ret
+        };
+    }
+    if (std.mem.eql(u8, name, "memset")) {
+        return &.{
+            0x49, 0x89, 0xf8, // mov r8, rdi
+            0x48, 0x89, 0xd1, // mov rcx, rdx
+            0x40, 0x88, 0xf0, // mov al, sil
+            0xf3, 0xaa, // rep stosb
+            0x4c, 0x89, 0xc0, // mov rax, r8
+            0xc3, // ret
+        };
+    }
+    return null;
+}
+
 /// Apply relocations and merge `.text`/`.data`/`.bss` from program object
 /// and runtime into output sections.
 ///
@@ -249,11 +294,13 @@ pub fn applyRelocations(
         }
     }
 
-    // Split undefined symbols into OS imports (Windows kernel32/ntdll) vs.
-    // unresolved. On Linux (or for any non-import name) there are no import
-    // thunks: an undefined symbol referenced by the *program* is a hard error
-    // rather than a silent `ret` stub. Symbols that only the runtime archive
-    // references internally (e.g. compiler-rt helpers) keep a `ret` stub.
+    // Split undefined symbols into OS imports (Windows kernel32/ntdll),
+    // synthesized compiler-rt helpers, and unresolved. On Linux (or for any
+    // non-import name) there are no import thunks: an undefined symbol
+    // referenced by the *program* is a hard error rather than a silent `ret`
+    // stub. Runtime-internal compiler-rt helpers get real implementations;
+    // anything else the runtime archive references internally keeps a `ret`
+    // stub.
     var import_names = std.ArrayList([]const u8).empty;
     defer import_names.deinit(gpa);
     var import_dlls = std.ArrayList(ferro_types.OsImportDll).empty;
@@ -264,6 +311,8 @@ pub fn applyRelocations(
             try import_names.append(gpa, name);
             try import_dlls.append(gpa, dll);
             stub_total_size += 6;
+        } else if (builtinHelperCode(name)) |code| {
+            stub_total_size += code.len;
         } else {
             // Is this name referenced by the program object?
             var from_prog = false;
@@ -306,16 +355,22 @@ pub fn applyRelocations(
         try stub_offsets.put(name, cur);
         if (ferro_types.isOsImport(name, target)) {
             cur += 6;
+        } else if (builtinHelperCode(name)) |code| {
+            cur += code.len;
         } else {
             cur += 1;
         }
     }
 
-    // Fill runtime-internal stubs with `ret`.
+    // Fill runtime-internal stubs with real helper code or `ret`.
     for (undef_names.items) |name| {
         if (ferro_types.isOsImport(name, target)) continue;
         const off = stub_offsets.get(name).?;
-        merged_text[@as(usize, off)] = 0xc3; // ret
+        if (builtinHelperCode(name)) |code| {
+            @memcpy(merged_text[@as(usize, off)..][0..code.len], code);
+        } else {
+            merged_text[@as(usize, off)] = 0xc3; // ret
+        }
         try symbols.put(name, .{ .section = ".text", .value = off });
     }
 
@@ -331,7 +386,7 @@ pub fn applyRelocations(
             // PT_LOAD segments must not share a page with incompatible
             // permissions, especially the page containing the entry stub.
             const has_tls = merged_tls_size + merged_tbss_size > 0;
-            const entry_stub_size: u64 = if (has_tls) 34 else 14;
+            const entry_stub_size: u64 = ferro_elf.linuxEntryStubSize(has_tls);
             const phdr_count: u64 = if (has_tls) 4 else 2;
             const header_size: u64 = 64 + phdr_count * 56;
             const data_file_off = std.mem.alignForward(u64, header_size + data_base + entry_stub_size, 0x1000);
@@ -351,80 +406,6 @@ pub fn applyRelocations(
     const tls_index_offset = if (emit_tls_index) std.mem.alignForward(u64, ordinary_data_size, 4) else ordinary_data_size;
     const tls_index_size: u64 = if (emit_tls_index) 4 else 0;
     const import_data_offset = tls_index_offset + tls_index_size;
-
-    // Program-defined symbols (.text / .data only).
-    for (program.symbols.items) |sym| {
-        if (sym.section == null) continue;
-        const sec = sym.section.?;
-        if (std.mem.startsWith(u8, sym.name, ".")) continue;
-        var addr: u64 = 0;
-        var out_sec = sec;
-        if (std.mem.eql(u8, sec, ".text")) {
-            addr = sym.value;
-        } else if (std.mem.eql(u8, sec, ".data")) {
-            addr = data_base + sym.value;
-        } else if (isTlsDataSectionName(sec)) {
-            addr = sym.value;
-            out_sec = ".tls";
-        } else if (std.mem.eql(u8, sec, ".tbss")) {
-            addr = merged_tls_size + sym.value;
-            out_sec = ".tls";
-        } else {
-            continue;
-        }
-        if (symbols.get(sym.name) == null) {
-            try symbols.put(sym.name, .{ .section = out_sec, .value = addr });
-        }
-    }
-
-    // Runtime-defined symbols (.text / .data / TLS only). First definition wins.
-    for (runtime.symbols.items) |sym| {
-        if (sym.section == null) continue;
-        const sec = sym.section.?;
-        if (std.mem.startsWith(u8, sym.name, ".")) continue;
-        var addr: u64 = 0;
-        var out_sec = sec;
-        if (std.mem.eql(u8, sec, ".text")) {
-            addr = prog_text_size + sym.value;
-        } else if (std.mem.eql(u8, sec, ".data")) {
-            addr = data_base + prog_data_size + sym.value;
-        } else if (isTlsDataSectionName(sec)) {
-            addr = rt_tls_base + sym.value;
-            out_sec = ".tls";
-        } else if (std.mem.eql(u8, sec, ".tbss")) {
-            addr = merged_tls_size + rt_tbss_base + sym.value;
-            out_sec = ".tls";
-        } else {
-            continue;
-        }
-        if (symbols.get(sym.name) == null) {
-            try symbols.put(sym.name, .{ .section = out_sec, .value = addr });
-        }
-    }
-
-    // Resolved undefined program symbols -> point to runtime definitions,
-    // adjusted to merged addresses.
-    var riter = resolved.resolved.iterator();
-    while (riter.next()) |node| {
-        const name = node.key_ptr.*;
-        const rt_addr = node.value_ptr.*;
-        var addr: u64 = 0;
-        var out_sec = rt_addr.section;
-        if (std.mem.eql(u8, rt_addr.section, ".text")) {
-            addr = prog_text_size + rt_addr.value;
-        } else if (std.mem.eql(u8, rt_addr.section, ".data")) {
-            addr = data_base + prog_data_size + rt_addr.value;
-        } else if (isTlsDataSectionName(rt_addr.section)) {
-            addr = rt_tls_base + rt_addr.value;
-            out_sec = ".tls";
-        } else if (std.mem.eql(u8, rt_addr.section, ".tbss")) {
-            addr = merged_tls_size + rt_tbss_base + rt_addr.value;
-            out_sec = ".tls";
-        } else {
-            continue;
-        }
-        try symbols.put(name, .{ .section = out_sec, .value = addr });
-    }
 
     // Add kernel32 import thunks to symbol map (thunk code filled below).
     for (import_names.items) |name| {
@@ -602,6 +583,97 @@ pub fn applyRelocations(
     }
     for (import_block.items, 0..) |b, i| {
         merged_data[@as(usize, import_data_offset) + i] = b;
+    }
+
+    // Zero-filled .bss lives in memory directly after the initialized .data
+    // image (the RW segment's memsz tail), so its symbols are ordinary
+    // writable-data addresses: they carry section ".data" so relocation
+    // application adds the text-to-data gap. Program .bss comes first, then
+    // the runtime archive's.
+    const bss_data_base = data_base + merged_data_size;
+
+    // Program-defined symbols (.text / .data / .bss / TLS only).
+    for (program.symbols.items) |sym| {
+        if (sym.section == null) continue;
+        const sec = sym.section.?;
+        if (std.mem.startsWith(u8, sym.name, ".")) continue;
+        var addr: u64 = 0;
+        var out_sec = sec;
+        if (std.mem.eql(u8, sec, ".text")) {
+            addr = sym.value;
+        } else if (std.mem.eql(u8, sec, ".data")) {
+            addr = data_base + sym.value;
+        } else if (std.mem.eql(u8, sec, ".bss")) {
+            addr = bss_data_base + sym.value;
+            out_sec = ".data";
+        } else if (isTlsDataSectionName(sec)) {
+            addr = sym.value;
+            out_sec = ".tls";
+        } else if (std.mem.eql(u8, sec, ".tbss")) {
+            addr = merged_tls_size + sym.value;
+            out_sec = ".tls";
+        } else {
+            continue;
+        }
+        if (symbols.get(sym.name) == null) {
+            try symbols.put(sym.name, .{ .section = out_sec, .value = addr });
+        }
+    }
+
+    // Runtime-defined symbols (.text / .data / .bss / TLS only). First
+    // definition wins.
+    for (runtime.symbols.items) |sym| {
+        if (sym.section == null) continue;
+        const sec = sym.section.?;
+        if (std.mem.startsWith(u8, sym.name, ".")) continue;
+        var addr: u64 = 0;
+        var out_sec = sec;
+        if (std.mem.eql(u8, sec, ".text")) {
+            addr = prog_text_size + sym.value;
+        } else if (std.mem.eql(u8, sec, ".data")) {
+            addr = data_base + prog_data_size + sym.value;
+        } else if (std.mem.eql(u8, sec, ".bss")) {
+            addr = bss_data_base + prog_bss_size + sym.value;
+            out_sec = ".data";
+        } else if (isTlsDataSectionName(sec)) {
+            addr = rt_tls_base + sym.value;
+            out_sec = ".tls";
+        } else if (std.mem.eql(u8, sec, ".tbss")) {
+            addr = merged_tls_size + rt_tbss_base + sym.value;
+            out_sec = ".tls";
+        } else {
+            continue;
+        }
+        if (symbols.get(sym.name) == null) {
+            try symbols.put(sym.name, .{ .section = out_sec, .value = addr });
+        }
+    }
+
+    // Resolved undefined program symbols -> point to runtime definitions,
+    // adjusted to merged addresses.
+    var riter = resolved.resolved.iterator();
+    while (riter.next()) |node| {
+        const name = node.key_ptr.*;
+        const rt_addr = node.value_ptr.*;
+        var addr: u64 = 0;
+        var out_sec = rt_addr.section;
+        if (std.mem.eql(u8, rt_addr.section, ".text")) {
+            addr = prog_text_size + rt_addr.value;
+        } else if (std.mem.eql(u8, rt_addr.section, ".data")) {
+            addr = data_base + prog_data_size + rt_addr.value;
+        } else if (std.mem.eql(u8, rt_addr.section, ".bss")) {
+            addr = bss_data_base + prog_bss_size + rt_addr.value;
+            out_sec = ".data";
+        } else if (isTlsDataSectionName(rt_addr.section)) {
+            addr = rt_tls_base + rt_addr.value;
+            out_sec = ".tls";
+        } else if (std.mem.eql(u8, rt_addr.section, ".tbss")) {
+            addr = merged_tls_size + rt_tbss_base + rt_addr.value;
+            out_sec = ".tls";
+        } else {
+            continue;
+        }
+        try symbols.put(name, .{ .section = out_sec, .value = addr });
     }
 
     // The TLS template has its own lifetime: loaders copy these bytes for

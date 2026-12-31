@@ -364,14 +364,17 @@ let sec_text: u8 = 0
 let sec_data: u8 = 1
 let sec_tls: u8 = 2
 let sec_tbss: u8 = 3
+let sec_bss: u8 = 4
 
 fn text_section() -> u8 { return sec_text }
 fn data_section() -> u8 { return sec_data }
 fn tls_section() -> u8 { return sec_tls }
 fn tbss_section() -> u8 { return sec_tbss }
+fn bss_section() -> u8 { return sec_bss }
 
 fn section_tag_name(tag: u8) -> String {
     if tag == sec_data { return ".data" }
+    if tag == sec_bss { return ".bss" }
     if tag == sec_tls { return ".tls" }
     return ".text"
 }
