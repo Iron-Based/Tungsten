@@ -13,27 +13,65 @@ import lib::list
 import lib::mem
 import lib::string_builder
 
+// Direct stderr writer for the per-case buffer trace below (trace lines must
+// not enter the compared builder).
+extern fn wfr_std_write(fd: i64, source: &u8, len: usize) -> i64
+
+fn trace_state(case_id: []u8, out: &list.List[u8]) {
+    let line = "trace " + case_id + " len=" + utoa(out.len as u64) + " cap=" + utoa(out.capacity as u64) + " data=" + utoa(out.data as u64) + "\n"
+    let _ = wfr_std_write(2, unsafe { (&line[0]) }, line.len as usize)
+}
+
 // ---------------------------------------------------------------------------
 // Record assembly
 // ---------------------------------------------------------------------------
 
+// Every put_* guards the append cursor: the CI windows runner surfaced a
+// one-off corruption where the builder's length regressed mid-dump (a stale
+// struct snapshot restored over the live one), which showed up as a hole of
+// dropped bytes with the tail shifted up. Detect the regression at the exact
+// call instead of failing later with an opaque byte diff.
 fn put_text(out: &mut list.List[u8], text: String) -> bool {
+    let before = out.len
     let result = { string_builder.append(out, text) }
+    let after = out.len
+    if after < before {
+        print("ferro parity: append cursor regressed in put_text: before=" + utoa(before as u64) + " after=" + utoa(after as u64) + " text.len=" + utoa(text.len as u64))
+        return false
+    }
     return match result { Ok(_) => true, Err(_) => false }
 }
 
 fn put_byte(out: &mut list.List[u8], value: u8) -> bool {
+    let before = out.len
     let result = { string_builder.append_byte(out, value) }
+    let after = out.len
+    if after < before {
+        print("ferro parity: append cursor regressed in put_byte: before=" + utoa(before as u64) + " after=" + utoa(after as u64))
+        return false
+    }
     return match result { Ok(_) => true, Err(_) => false }
 }
 
 fn put_u64(out: &mut list.List[u8], value: u64) -> bool {
+    let before = out.len
     let result = { string_builder.append_u64(out, value) }
+    let after = out.len
+    if after < before {
+        print("ferro parity: append cursor regressed in put_u64: before=" + utoa(before as u64) + " after=" + utoa(after as u64) + " value=" + utoa(value))
+        return false
+    }
     return match result { Ok(_) => true, Err(_) => false }
 }
 
 fn put_i64(out: &mut list.List[u8], value: i64) -> bool {
+    let before = out.len
     let result = { string_builder.append_i64(out, value) }
+    let after = out.len
+    if after < before {
+        print("ferro parity: append cursor regressed in put_i64: before=" + utoa(before as u64) + " after=" + utoa(after as u64) + " value=" + utoa(value as u64))
+        return false
+    }
     return match result { Ok(_) => true, Err(_) => false }
 }
 
@@ -219,7 +257,11 @@ fn run_archive_case(out: &mut list.List[u8], case_id: []u8, line: []u8, pos: &mu
         more = { next_token(line, &mut pos.*, &mut start, &mut end) }
     }
 
-    let path = "zig-out/ferro_parity_wfr_tmp.a"
+    // The temp archive lives in the current directory, not under zig-out/:
+    // suite workers share the real zig-out through a junction, and two
+    // concurrent runs of this suite truncated each other's container
+    // (readers saw ObjectMissing). The working directory is private.
+    let path = "ferro_parity_wfr_tmp.a"
     let archive_bytes = { string_builder.bytes(&archive) }
     let written = { fs.write_file(path, archive_bytes) }
     if match written { Ok(_) => false, Err(_) => true } { return false }
@@ -233,7 +275,34 @@ fn run_archive_case(out: &mut list.List[u8], case_id: []u8, line: []u8, pos: &mu
     return dump_object(out, &obj)
 }
 
-fn run_manifest(manifest_path: String, out: &mut list.List[u8]) -> bool {
+// After every manifest case, the accumulated dump must be a byte-prefix of
+// the expected text. A violation localized to one case turns the opaque
+// full-dump diff into the exact case and byte offset where the corruption
+// entered (the windows CI failure dropped a 9778-byte hole mid-run).
+fn verify_prefix(out: &list.List[u8], expected: []u8, case_id: []u8) -> bool {
+    let written = { string_builder.bytes(out) }
+    let n = written.len as usize
+    let total = expected.len as usize
+    if n > total {
+        print("ferro parity: prefix check: case '" + case_id + "' produced " + utoa(n as u64) + " bytes, expected total " + utoa(total as u64))
+        return false
+    }
+    mut i: usize = 0
+    while i < n {
+        if written[i] != expected[i] {
+            print("ferro parity: prefix check: case '" + case_id + "' diverges at byte " + utoa(i as u64) + " (written " + utoa(n as u64) + ", case_start len=" + utoa(out.len as u64) + ", data=" + utoa(out.data as u64) + ", capacity=" + utoa(out.capacity as u64) + ")")
+            let from = if i > 24 { i - 24 } else { 0 as usize }
+            let to = if i + 24 < n { i + 24 } else { n }
+            print("actual: " + written[from..to])
+            print("expect: " + expected[from..to])
+            return false
+        }
+        i += 1 as usize
+    }
+    return true
+}
+
+fn run_manifest(manifest_path: String, expected: []u8, out: &mut list.List[u8]) -> bool {
     mut manifest: []u8 = mem.raw_slice[u8](0, 0)
     let read = { fs.slurp_file(manifest_path, &mut manifest) }
     if match read { Ok(_) => false, Err(_) => true } { return false }
@@ -273,6 +342,9 @@ fn run_manifest(manifest_path: String, out: &mut list.List[u8]) -> bool {
             return false
         }
         count += 1 as usize
+        let ok = { verify_prefix(&out.*, expected, case_id) }
+        if !ok { return false }
+        { trace_state(case_id, &out.*) }
     }
     print("ferro parity: " + itoa(count as i64) + " object records match the seed reader")
     return true
@@ -290,7 +362,7 @@ test "object records match the seed Ferro reader" {
         assert(match expected_read { Ok(_) => true, Err(_) => false })
 
         mut out = string_builder.new()
-        { assert(run_manifest("libs/backend/src/wfr/be_ferro_parity.manifest", &mut out)) }
+        { assert(run_manifest("libs/backend/src/wfr/be_ferro_parity.manifest", expected, &mut out)) }
         let written = { string_builder.bytes(&out) }
         if !string_eq(written, expected) {
             print("ferro parity: record mismatch")
